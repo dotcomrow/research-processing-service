@@ -1,0 +1,54 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: research-processing-service
+  namespace: research
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: research-processing-service
+  namespace: research
+  annotations:
+    reloader.stakater.com/auto: "true"
+spec:
+  replicas: 1
+  selector: { matchLabels: { app.kubernetes.io/name: research-processing-service } }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: research-processing-service }
+      annotations:
+        linkerd.io/inject: "enabled"
+        platform.suncoast.systems/image-revision: "initial"
+    spec:
+      serviceAccountName: research-processing-service
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: service
+          image: ghcr.io/dotcomrow/research-processing-service:latest
+          imagePullPolicy: Always
+          ports: [{ name: health, containerPort: 8080 }]
+          envFrom:
+            - configMapRef: { name: research-processing-service }
+          env:
+            - { name: DB_HOST, valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_HOST } } }
+            - { name: DB_PORT, valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_PORT } } }
+            - { name: DB_NAME, valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_NAME } } }
+            - { name: DB_USER, valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_INGEST_USERNAME } } }
+            - { name: DB_PASSWORD, valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: DB_INGEST_PASSWORD } } }
+            - { name: KAFKA_SASL_USERNAME, valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: KAFKA_SASL_USERNAME } } }
+            - { name: KAFKA_SASL_PASSWORD, valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: KAFKA_SASL_PASSWORD } } }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { cpu: "2", memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          startupProbe: { httpGet: { path: /healthz, port: health }, periodSeconds: 5, failureThreshold: 30 }
+          readinessProbe: { httpGet: { path: /readyz, port: health }, periodSeconds: 10, timeoutSeconds: 3 }
+          livenessProbe: { httpGet: { path: /healthz, port: health }, periodSeconds: 20, timeoutSeconds: 3 }

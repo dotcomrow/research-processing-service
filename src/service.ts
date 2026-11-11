@@ -1,0 +1,298 @@
+import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import type { PoolClient } from "pg";
+import { classifyFeedback, deterministicSummary, extractConcepts, questionTerms } from "./analysis.js";
+import { config } from "./config.js";
+import { pool, withWorkspace } from "./db.js";
+import { consumer, producer, publishEvent, type ResearchEvent } from "./kafka.js";
+import { embed, generate } from "./ollama.js";
+
+let kafkaReady = false;
+
+function digest(value: string): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+async function ensurePipeline(client: PoolClient, workspaceId: string, projectId: string): Promise<string> {
+  const existing = await client.query(
+    `SELECT id FROM research.processing_pipelines
+     WHERE workspace_id = $1 AND project_id = $2 AND pipeline_key = 'builtin-research-analysis' AND version = '1.0.0'`,
+    [workspaceId, projectId]);
+  if (existing.rows[0]) return existing.rows[0].id as string;
+  const pipelineId = randomUUID();
+  await client.query(
+    `INSERT INTO research.processing_pipelines
+      (id, workspace_id, project_id, domain_pack_key, domain_pack_version, pipeline_key, version, name, status)
+     VALUES ($1, $2, $3, 'core', '1.0.0', 'builtin-research-analysis', '1.0.0', 'Built-in research analysis', 'active')`,
+    [pipelineId, workspaceId, projectId]);
+  const versions = await client.query(
+    `SELECT pv.id, pd.processor_key
+     FROM research.processor_versions pv JOIN research.processor_definitions pd ON pd.id = pv.processor_id
+     WHERE pv.active AND pd.processor_key IN ('ai-summarizer','concept-extractor','feedback-classifier','embedding-generator')`);
+  let step = 0;
+  for (const version of versions.rows) {
+    await client.query(
+      `INSERT INTO research.pipeline_steps
+        (pipeline_id, step_order, step_key, processor_version_id, output_key, required)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [pipelineId, step++, version.processor_key, version.id, version.processor_key, version.processor_key !== "embedding-generator"]);
+  }
+  return pipelineId;
+}
+
+async function updateConceptMetric(client: PoolClient, workspaceId: string, projectId: string, entityId: string): Promise<void> {
+  await client.query(
+    `INSERT INTO research.entity_metric_windows
+      (workspace_id, project_id, entity_id, window_kind, window_start, window_end,
+       artifact_count, mention_count, distinct_source_count, importance_score)
+     SELECT $1, $2, $3, 'day', date_trunc('day', now()), date_trunc('day', now()) + interval '1 day',
+       count(DISTINCT em.artifact_id), coalesce(sum(em.mention_count), 0),
+       count(DISTINCT a.source_connection_id), coalesce(sum(em.mention_count), 0) * greatest(count(DISTINCT a.source_connection_id), 1)
+     FROM research.entity_mentions em JOIN research.artifacts a ON a.id = em.artifact_id
+     WHERE em.project_id = $2 AND em.entity_id = $3 AND em.created_at >= date_trunc('day', now())
+     ON CONFLICT (project_id, entity_id, window_kind, window_start, window_end)
+     DO UPDATE SET artifact_count = EXCLUDED.artifact_count, mention_count = EXCLUDED.mention_count,
+       distinct_source_count = EXCLUDED.distinct_source_count, importance_score = EXCLUDED.importance_score,
+       computed_at = now()`, [workspaceId, projectId, entityId]);
+}
+
+async function handleArtifact(event: ResearchEvent): Promise<void> {
+  const workspaceId = event.workspace_id;
+  const projectId = event.project_id;
+  const artifactId = event.payload.artifact_id;
+  if (!workspaceId || !projectId || typeof artifactId !== "string") throw new Error("artifact event lacks required identifiers");
+
+  const initial = await withWorkspace(workspaceId, async (client) => {
+    const result = await client.query(
+      `SELECT id, title, body_text, inline_payload, object_uri, content_sha256
+       FROM research.artifacts WHERE id = $1 AND project_id = $2`, [artifactId, projectId]);
+    const artifact = result.rows[0] as { id: string; title: string | null; body_text: string | null; inline_payload: unknown; object_uri: string | null; content_sha256: string } | undefined;
+    if (!artifact) throw new Error("artifact unavailable in workspace");
+    const content = artifact.body_text ?? (artifact.inline_payload ? JSON.stringify(artifact.inline_payload) : null);
+    if (!content) throw new Error(`artifact content is external at ${artifact.object_uri ?? "unknown location"}; durable object retrieval is not configured`);
+    const pipelineId = await ensurePipeline(client, workspaceId, projectId);
+    const runId = randomUUID();
+    const inserted = await client.query(
+      `INSERT INTO research.processing_runs
+        (id, workspace_id, project_id, artifact_id, pipeline_id, idempotency_key, status, started_at, input_sha256, correlation_id)
+       VALUES ($1, $2, $3, $4, $5, $6, 'running', now(), $7, $8)
+       ON CONFLICT (artifact_id, pipeline_id, idempotency_key) DO NOTHING RETURNING id`,
+      [runId, workspaceId, projectId, artifactId, pipelineId, event.idempotency_key, artifact.content_sha256, event.correlation_id]);
+    return inserted.rowCount === 1 ? { artifact, content, runId } : null;
+  });
+  if (!initial) return;
+
+  const fallbackSummary = deterministicSummary(initial.content);
+  const summary = await generate(
+    `Summarize this source as factual research evidence. Do not invent claims. Keep important complaints, requests, strengths, and numbers.\n\n${initial.content.slice(0, 24000)}`)
+    ?? fallbackSummary;
+  const concepts = extractConcepts(`${initial.artifact.title ?? ""} ${initial.content}`);
+  const classifications = classifyFeedback(initial.content);
+  const vector = await embed(summary);
+
+  await withWorkspace(workspaceId, async (client) => {
+    const evidenceResult = await client.query(
+      `INSERT INTO research.evidence_items
+        (workspace_id, project_id, artifact_id, evidence_type, excerpt, confidence, provenance)
+       VALUES ($1, $2, $3, 'summary', $4, $5, $6) RETURNING id`,
+      [workspaceId, projectId, artifactId, summary, config.OLLAMA_ENABLED ? 0.8 : 0.6,
+       { processing_run_id: initial.runId, model: config.OLLAMA_ENABLED ? config.OLLAMA_MODEL : "deterministic" }]);
+    const evidenceId = evidenceResult.rows[0].id as string;
+    const entityIds: string[] = [];
+    for (const concept of concepts) {
+      const entityResult = await client.query(
+        `INSERT INTO research.entities
+          (workspace_id, entity_type, entity_key, display_name)
+         VALUES ($1, 'concept', $2, $3)
+         ON CONFLICT (workspace_id, entity_type, entity_key)
+         DO UPDATE SET display_name = EXCLUDED.display_name, last_seen_at = now(), updated_at = now()
+         RETURNING id`, [workspaceId, concept.key, concept.display]);
+      const entityId = entityResult.rows[0].id as string;
+      entityIds.push(entityId);
+      await client.query(
+        `INSERT INTO research.entity_mentions
+          (workspace_id, project_id, artifact_id, evidence_item_id, entity_id, processing_run_id,
+           mention_role, mention_count, relevance, confidence, context_excerpt, extraction_metadata)
+         VALUES ($1, $2, $3, $4, $5, $6, 'topic', $7, $8, $9, $10, $11)`,
+        [workspaceId, projectId, artifactId, evidenceId, entityId, initial.runId, concept.count,
+         Math.min(1, concept.count / 10), config.OLLAMA_ENABLED ? 0.8 : 0.6, summary.slice(0, 1000), { extractor: "builtin-concepts", version: "1.0.0" }]);
+    }
+    for (const classification of classifications) {
+      const observation = await client.query(
+        `INSERT INTO research.observations
+          (workspace_id, project_id, entity_id, observation_type, label, polarity, value_text,
+           confidence, evidence_count, model_ref)
+         VALUES ($1, $2, $3, $4, $4, $5, $6, $7, 1, $8) RETURNING id`,
+        [workspaceId, projectId, entityIds[0] ?? null, classification,
+         classification === "strength" ? "positive" : classification === "other" ? "neutral" : "negative",
+         summary, config.OLLAMA_ENABLED ? 0.8 : 0.6, config.OLLAMA_ENABLED ? config.OLLAMA_MODEL : "builtin-feedback-v1"]);
+      await client.query("INSERT INTO research.observation_evidence (observation_id, evidence_item_id) VALUES ($1, $2)",
+        [observation.rows[0].id, evidenceId]);
+    }
+    if (vector) {
+      await client.query(
+        `INSERT INTO research.embeddings
+          (workspace_id, project_id, subject_type, subject_id, model_key, model_version, dimensions, embedding_values, content_sha256)
+         VALUES ($1, $2, 'artifact-summary', $3, $4, 'latest', $5, $6, $7)
+         ON CONFLICT DO NOTHING`,
+        [workspaceId, projectId, artifactId, config.OLLAMA_EMBEDDING_MODEL, vector.length, vector, digest(summary)]);
+    }
+    await client.query(
+      `INSERT INTO research.artifact_analyses
+        (workspace_id, project_id, artifact_id, processing_run_id, analysis_type, analysis_version,
+         summary_text, result, confidence, model_ref, content_sha256)
+       VALUES ($1, $2, $3, $4, 'research-analysis', '1.0.0', $5, $6, $7, $8, $9)`,
+      [workspaceId, projectId, artifactId, initial.runId, summary, { concepts, classifications },
+       config.OLLAMA_ENABLED ? 0.8 : 0.6, config.OLLAMA_ENABLED ? config.OLLAMA_MODEL : "deterministic", digest(summary)]);
+    for (const entityId of entityIds) await updateConceptMetric(client, workspaceId, projectId, entityId);
+    await client.query(
+      `UPDATE research.processing_runs SET status = 'succeeded', finished_at = now(), output_sha256 = $2,
+       metrics = $3 WHERE id = $1`, [initial.runId, digest(JSON.stringify({ summary, concepts, classifications })),
+       { concept_count: concepts.length, classifications, embedding_dimensions: vector?.length ?? 0 }]);
+  });
+
+  await publishEvent({
+    topic: "research.processing.events.v1", eventType: "research.processing.succeeded",
+    workspaceId, projectId, correlationId: event.correlation_id, causationId: event.event_id,
+    idempotencyKey: `processing:${initial.runId}`, payload: { processing_run_id: initial.runId, artifact_id: artifactId, concept_count: concepts.length }
+  });
+}
+
+async function handleQuestion(event: ResearchEvent): Promise<void> {
+  const workspaceId = event.workspace_id;
+  const projectId = event.project_id;
+  const questionId = event.payload.question_id;
+  if (!workspaceId || !projectId || typeof questionId !== "string") throw new Error("question event lacks required identifiers");
+  const retrieved = await withWorkspace(workspaceId, async (client) => {
+    const questionResult = await client.query(
+      "SELECT question_text FROM research.research_questions WHERE id = $1 AND project_id = $2", [questionId, projectId]);
+    if (!questionResult.rows[0]) throw new Error("question unavailable in workspace");
+    const question = questionResult.rows[0].question_text as string;
+    await client.query("UPDATE research.research_questions SET status = 'retrieving' WHERE id = $1", [questionId]);
+    const retrievalId = randomUUID();
+    const terms = questionTerms(question);
+    await client.query(
+      `INSERT INTO research.retrieval_runs
+        (id, question_id, retrieval_method, query_terms, status, started_at)
+       VALUES ($1, $2, 'keyword', $3, 'running', now())`, [retrievalId, questionId, terms]);
+    const patterns = terms.map((term) => `%${term}%`);
+    const evidence = await client.query(
+      `SELECT ei.id, ei.excerpt, ei.artifact_id, a.title, a.canonical_url,
+              (SELECT count(*) FROM unnest($2::text[]) AS pattern(value)
+               WHERE lower(coalesce(ei.excerpt, '')) LIKE pattern.value) AS score
+       FROM research.evidence_items ei JOIN research.artifacts a ON a.id = ei.artifact_id
+       WHERE ei.project_id = $1 AND ($3::boolean OR lower(coalesce(ei.excerpt, '')) LIKE ANY($2::text[]))
+       ORDER BY score DESC, ei.created_at DESC LIMIT 12`, [projectId, patterns, patterns.length === 0]);
+    let rank = 1;
+    for (const item of evidence.rows) {
+      await client.query(
+        `INSERT INTO research.retrieval_results
+          (retrieval_run_id, rank, subject_type, subject_id, artifact_id, evidence_item_id, keyword_score, combined_score)
+         VALUES ($1, $2, 'evidence', $3, $4, $3, $5, $5)`,
+        [retrievalId, rank++, item.id, item.artifact_id, Number(item.score)]);
+    }
+    await client.query("UPDATE research.retrieval_runs SET status = 'succeeded', finished_at = now(), metrics = $2 WHERE id = $1",
+      [retrievalId, { result_count: evidence.rowCount }]);
+    await client.query("UPDATE research.research_questions SET status = 'answering' WHERE id = $1", [questionId]);
+    return { question, retrievalId, evidence: evidence.rows as Array<{ id: string; excerpt: string; title: string | null; canonical_url: string | null }> };
+  });
+
+  const evidencePrompt = retrieved.evidence.map((item, index) => `[${index + 1}] ${item.title ?? "Source"}: ${item.excerpt}`).join("\n\n");
+  const generated = await generate(
+    `Answer the question using only the numbered evidence. Cite sources as [1], [2], and so on. If evidence is insufficient, say so.\n\nQuestion: ${retrieved.question}\n\nEvidence:\n${evidencePrompt.slice(0, 24000)}`);
+  const fallback = retrieved.evidence.length > 0
+    ? `The available evidence indicates:\n\n${retrieved.evidence.slice(0, 5).map((item, index) => `- ${deterministicSummary(item.excerpt, 300)} [${index + 1}]`).join("\n")}`
+    : "There is not enough collected evidence to answer this question yet.";
+  const answer = generated ?? fallback;
+
+  const answerId = await withWorkspace(workspaceId, async (client) => {
+    const id = randomUUID();
+    await client.query(
+      `INSERT INTO research.generated_answers
+        (id, question_id, retrieval_run_id, answer_version, answer_text, model_ref, confidence, status)
+       VALUES ($1, $2, $3, 1, $4, $5, $6, 'ready')
+       ON CONFLICT (question_id, answer_version) DO UPDATE SET answer_text = EXCLUDED.answer_text,
+         model_ref = EXCLUDED.model_ref, confidence = EXCLUDED.confidence, status = 'ready'`,
+      [id, questionId, retrieved.retrievalId, answer, generated ? config.OLLAMA_MODEL : "deterministic-evidence-v1",
+       retrieved.evidence.length > 0 ? (generated ? 0.8 : 0.6) : 0.2]);
+    const answerResult = await client.query("SELECT id FROM research.generated_answers WHERE question_id = $1 AND answer_version = 1", [questionId]);
+    const actualId = answerResult.rows[0].id as string;
+    for (const [index, item] of retrieved.evidence.entries()) {
+      await client.query(
+        `INSERT INTO research.answer_citations (answer_id, evidence_item_id, ordinal)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+        [actualId, item.id, index + 1]);
+    }
+    await client.query("UPDATE research.research_questions SET status = 'answered', answered_at = now() WHERE id = $1", [questionId]);
+    return actualId;
+  });
+  await publishEvent({
+    topic: "research.answer.generated.v1", eventType: "research.answer.generated",
+    workspaceId, projectId, correlationId: event.correlation_id, causationId: event.event_id,
+    idempotencyKey: `answer:${answerId}`, payload: { question_id: questionId, answer_id: answerId, citation_count: retrieved.evidence.length }
+  });
+}
+
+async function recordFailure(event: ResearchEvent, topic: string, error: unknown): Promise<void> {
+  if (!event.workspace_id || !event.project_id) return;
+  const message = error instanceof Error ? error.message : "processing failed";
+  await withWorkspace(event.workspace_id, async (client) => {
+    await client.query(
+      `INSERT INTO research.processing_failures
+        (workspace_id, project_id, stage, source_reference, correlation_id, error_class,
+         error_message, retryable, payload)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, true, $8)`,
+      [event.workspace_id, event.project_id, topic,
+       String(event.payload.artifact_id ?? event.payload.question_id ?? event.event_id),
+       event.correlation_id, error instanceof Error ? error.name : "Error", message.slice(0, 4000), event.payload]);
+    if (typeof event.payload.artifact_id === "string") {
+      await client.query(
+        `UPDATE research.processing_runs SET status = 'failed', finished_at = now(), error_summary = $3
+         WHERE artifact_id = $1 AND idempotency_key = $2 AND status IN ('queued','running')`,
+        [event.payload.artifact_id, event.idempotency_key, message.slice(0, 4000)]);
+    }
+    if (typeof event.payload.question_id === "string") {
+      await client.query("UPDATE research.research_questions SET status = 'failed' WHERE id = $1",
+        [event.payload.question_id]);
+    }
+  });
+}
+
+const healthServer = createServer(async (req, res) => {
+  if (req.url === "/healthz") return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
+  if (req.url === "/readyz") {
+    try {
+      await pool.query("SELECT 1");
+      return void res.writeHead(kafkaReady ? 200 : 503, { "content-type": "application/json" }).end(JSON.stringify({ ok: kafkaReady }));
+    } catch { return void res.writeHead(503).end(); }
+  }
+  res.writeHead(404).end();
+}).listen(config.PORT);
+
+async function main(): Promise<void> {
+  await producer.connect();
+  await consumer.connect();
+  await consumer.subscribe({ topics: ["research.artifact.ingested.v1", "research.question.commands.v1"], fromBeginning: false });
+  kafkaReady = true;
+  await consumer.run({ eachMessage: async ({ topic, message }) => {
+    if (!message.value) return;
+    const event = JSON.parse(message.value.toString("utf8")) as ResearchEvent;
+    try {
+      if (topic === "research.artifact.ingested.v1") await handleArtifact(event);
+      else await handleQuestion(event);
+    } catch (error) {
+      await recordFailure(event, topic, error).catch((recordError) => {
+        console.error("[research-processing-service] failed to record processing error", recordError);
+      });
+      throw error;
+    }
+  }});
+}
+void main().catch((error) => { console.error("[research-processing-service] fatal", error); process.exitCode = 1; });
+
+async function shutdown(): Promise<void> {
+  healthServer.close();
+  await Promise.allSettled([consumer.disconnect(), producer.disconnect(), pool.end()]);
+}
+process.on("SIGTERM", () => void shutdown());
+process.on("SIGINT", () => void shutdown());

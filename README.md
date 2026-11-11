@@ -1,2 +1,34 @@
-# research-processing-service
-Parsing, Ollama/AI processing, summaries, concepts, embeddings, clustering, metrics, scoring, retrieval, answers, reports, and alerts.
+# Research processing service
+
+Kafka worker for versioned artifact analysis and evidence-grounded question
+answering. It combines deterministic extraction with optional Ollama summaries,
+embeddings, and answers while retaining processor, model, prompt, and evidence
+provenance in Yugabyte.
+
+The initial worker:
+
+- creates a project-scoped built-in processing pipeline;
+- summarizes artifacts and classifies complaints, feature requests, strengths,
+  and workarounds;
+- extracts reusable concepts and source backlinks;
+- optionally stores Ollama embeddings;
+- updates daily concept metrics;
+- performs keyword evidence retrieval and generates cited answers.
+
+AI calls are optional. Deterministic summaries, classifications, concepts, and
+answers keep the pipeline usable when Ollama or a requested model is not ready.
+
+```sh
+cp .env.example .env
+npm install
+npm run dev
+```
+
+Validation:
+
+```sh
+npm run typecheck
+npm test
+npm run build
+kubectl apply --dry-run=client -f manifests/
+```

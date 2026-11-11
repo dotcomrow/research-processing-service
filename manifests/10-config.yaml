@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: research-processing-service
+  namespace: research
+data:
+  PORT: "8080"
+  DB_SSLMODE: "disable"
+  KAFKA_BROKERS: "kafka.kafka.svc.internal.lan:9092"
+  KAFKA_SECURITY_PROTOCOL: "SASL_PLAINTEXT"
+  KAFKA_SASL_MECHANISM: "scram-sha-256"
+  OLLAMA_ENABLED: "true"
+  OLLAMA_BASE_URL: "http://ollama.ollama.svc.cluster.local:11434"
+  OLLAMA_MODEL: "qwen3:14b"
+  OLLAMA_EMBEDDING_ENABLED: "false"
+  OLLAMA_EMBEDDING_MODEL: "nomic-embed-text"
+  OLLAMA_TIMEOUT_MS: "120000"
