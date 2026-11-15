@@ -19,7 +19,7 @@ spec:
       labels: { app.kubernetes.io/name: research-processing-service }
       annotations:
         linkerd.io/inject: "enabled"
-        platform.suncoast.systems/image-revision: "2026-11-15-question-json-fix"
+        platform.suncoast.systems/image-revision: "dcfc40e569341ccb7d579519032f99295f3d09d1"
     spec:
       serviceAccountName: research-processing-service
       securityContext:
