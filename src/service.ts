@@ -270,7 +270,8 @@ async function handleQuestion(event: ResearchEvent): Promise<void> {
     await client.query(
       `INSERT INTO research.retrieval_runs
         (id, question_id, retrieval_method, query_terms, status, started_at)
-       VALUES ($1, $2, 'keyword', $3, 'running', now())`, [retrievalId, questionId, terms]);
+       VALUES ($1, $2, 'keyword', $3::jsonb, 'running', now())`,
+      [retrievalId, questionId, JSON.stringify(terms)]);
     const patterns = terms.map((term) => `%${term}%`);
     const evidence = await client.query(
       `SELECT ei.id, ei.excerpt, ei.artifact_id, a.title, a.canonical_url,
