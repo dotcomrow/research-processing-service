@@ -15,3 +15,9 @@ data:
   OLLAMA_EMBEDDING_ENABLED: "false"
   OLLAMA_EMBEDDING_MODEL: "nomic-embed-text"
   OLLAMA_TIMEOUT_MS: "120000"
+  # Enable only after the research-policy KJAR is published and STARTED in KIE Server.
+  RESEARCH_RULES_ENABLED: "false"
+  RESEARCH_RULES_BASE_URL: "http://kie-server-auth-proxy.drools.svc.cluster.local:8080/kie-server/services/rest/server"
+  RESEARCH_RULES_CONTAINER_ID: "research-policy"
+  RESEARCH_RULES_SESSION: "research-policy-ksession"
+  RESEARCH_RULES_TIMEOUT_MS: "5000"

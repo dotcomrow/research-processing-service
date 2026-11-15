@@ -18,6 +18,14 @@ The initial worker:
 AI calls are optional. Deterministic summaries, classifications, concepts, and
 answers keep the pipeline usable when Ollama or a requested model is not ready.
 
+Artifact processing can also be tuned through the generic `research-policy`
+Drools container. Rules can choose AI/deterministic summarization, embeddings,
+concept limits, observation thresholds, opportunity scores, priority, revisit
+timing, and investigation promotion. Every result is recorded in
+`research.decisions`; the worker executes the action plan and uses an audited
+built-in policy when KIE is disabled or unavailable. Keep
+`RESEARCH_RULES_ENABLED=false` until the KJAR is published and STARTED.
+
 ```sh
 cp .env.example .env
 npm install

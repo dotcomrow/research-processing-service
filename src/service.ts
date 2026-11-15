@@ -6,11 +6,21 @@ import { config } from "./config.js";
 import { pool, withWorkspace } from "./db.js";
 import { consumer, producer, publishEvent, type ResearchEvent } from "./kafka.js";
 import { embed, generate } from "./ollama.js";
+import { evaluateResearchPolicy } from "./rules.js";
 
 let kafkaReady = false;
 
 function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function numeric(value: unknown, fallback = 0): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
 }
 
 async function ensurePipeline(client: PoolClient, workspaceId: string, projectId: string): Promise<string> {
@@ -64,9 +74,12 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
 
   const initial = await withWorkspace(workspaceId, async (client) => {
     const result = await client.query(
-      `SELECT id, title, body_text, inline_payload, object_uri, content_sha256
-       FROM research.artifacts WHERE id = $1 AND project_id = $2`, [artifactId, projectId]);
-    const artifact = result.rows[0] as { id: string; title: string | null; body_text: string | null; inline_payload: unknown; object_uri: string | null; content_sha256: string } | undefined;
+      `SELECT a.id, a.title, a.body_text, a.inline_payload, a.object_uri, a.content_sha256,
+              a.artifact_type, a.source_metadata, sc.source_type_key
+       FROM research.artifacts a
+       JOIN research.source_connections sc ON sc.id = a.source_connection_id
+       WHERE a.id = $1 AND a.project_id = $2`, [artifactId, projectId]);
+    const artifact = result.rows[0] as { id: string; title: string | null; body_text: string | null; inline_payload: unknown; object_uri: string | null; content_sha256: string; artifact_type: string; source_metadata: unknown; source_type_key: string } | undefined;
     if (!artifact) throw new Error("artifact unavailable in workspace");
     const content = artifact.body_text ?? (artifact.inline_payload ? JSON.stringify(artifact.inline_payload) : null);
     if (!content) throw new Error(`artifact content is external at ${artifact.object_uri ?? "unknown location"}; durable object retrieval is not configured`);
@@ -82,21 +95,45 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
   });
   if (!initial) return;
 
-  const fallbackSummary = deterministicSummary(initial.content);
-  const summary = await generate(
-    `Summarize this source as factual research evidence. Do not invent claims. Keep important complaints, requests, strengths, and numbers.\n\n${initial.content.slice(0, 24000)}`)
-    ?? fallbackSummary;
-  const concepts = extractConcepts(`${initial.artifact.title ?? ""} ${initial.content}`);
   const classifications = classifyFeedback(initial.content);
-  const vector = await embed(summary);
+  const preliminaryConcepts = extractConcepts(`${initial.artifact.title ?? ""} ${initial.content}`, 50);
+  const metadata = record(initial.artifact.source_metadata);
+  const policyInput = {
+    decisionPoint: "artifact-processing",
+    sourceType: initial.artifact.source_type_key,
+    artifactType: initial.artifact.artifact_type,
+    contentLength: initial.content.length,
+    complaintCount: classifications.filter((value) => value === "complaint").length,
+    featureRequestCount: classifications.filter((value) => value === "feature-request").length,
+    strengthCount: classifications.filter((value) => value === "strength").length,
+    conceptCount: preliminaryConcepts.length,
+    distinctSourceCount: 1,
+    ratingCount: numeric(metadata.rating_count ?? metadata.ratingCount),
+    rating: numeric(metadata.rating),
+    price: numeric(metadata.price),
+    engagementScore: numeric(metadata.engagement_score ?? metadata.points ?? metadata.score),
+    confidence: config.OLLAMA_ENABLED ? 0.8 : 0.6,
+    aiAvailable: config.OLLAMA_ENABLED,
+    embeddingAvailable: config.OLLAMA_EMBEDDING_ENABLED
+  };
+  const policy = await evaluateResearchPolicy(policyInput);
+  const fallbackSummary = deterministicSummary(initial.content, policy.decision.maxSummaryCharacters);
+  const generatedSummary = policy.decision.useAiSummary
+    ? await generate(`Summarize this source as factual research evidence. Do not invent claims. Keep important complaints, requests, strengths, and numbers.\n\n${initial.content.slice(0, 24000)}`)
+    : null;
+  const summary = generatedSummary ?? fallbackSummary;
+  const concepts = preliminaryConcepts.slice(0, policy.decision.maxConcepts);
+  const evidenceConfidence = generatedSummary ? 0.8 : 0.6;
+  const emittedClassifications = policy.decision.emitObservations && evidenceConfidence >= policy.decision.minimumConfidence ? classifications : [];
+  const vector = policy.decision.createEmbedding ? await embed(summary) : null;
 
   await withWorkspace(workspaceId, async (client) => {
     const evidenceResult = await client.query(
       `INSERT INTO research.evidence_items
         (workspace_id, project_id, artifact_id, evidence_type, excerpt, confidence, provenance)
        VALUES ($1, $2, $3, 'summary', $4, $5, $6) RETURNING id`,
-      [workspaceId, projectId, artifactId, summary, config.OLLAMA_ENABLED ? 0.8 : 0.6,
-       { processing_run_id: initial.runId, model: config.OLLAMA_ENABLED ? config.OLLAMA_MODEL : "deterministic" }]);
+      [workspaceId, projectId, artifactId, summary, evidenceConfidence,
+       { processing_run_id: initial.runId, model: generatedSummary ? config.OLLAMA_MODEL : "deterministic", policy_provider: policy.provider, rule_version: policy.decision.ruleVersion }]);
     const evidenceId = evidenceResult.rows[0].id as string;
     const entityIds: string[] = [];
     for (const concept of concepts) {
@@ -115,9 +152,9 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
            mention_role, mention_count, relevance, confidence, context_excerpt, extraction_metadata)
          VALUES ($1, $2, $3, $4, $5, $6, 'topic', $7, $8, $9, $10, $11)`,
         [workspaceId, projectId, artifactId, evidenceId, entityId, initial.runId, concept.count,
-         Math.min(1, concept.count / 10), config.OLLAMA_ENABLED ? 0.8 : 0.6, summary.slice(0, 1000), { extractor: "builtin-concepts", version: "1.0.0" }]);
+         Math.min(1, concept.count / 10), evidenceConfidence, summary.slice(0, 1000), { extractor: "builtin-concepts", version: "1.0.0", policy_rule_version: policy.decision.ruleVersion }]);
     }
-    for (const classification of classifications) {
+    for (const classification of emittedClassifications) {
       const observation = await client.query(
         `INSERT INTO research.observations
           (workspace_id, project_id, entity_id, observation_type, label, polarity, value_text,
@@ -125,9 +162,65 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
          VALUES ($1, $2, $3, $4, $4, $5, $6, $7, 1, $8) RETURNING id`,
         [workspaceId, projectId, entityIds[0] ?? null, classification,
          classification === "strength" ? "positive" : classification === "other" ? "neutral" : "negative",
-         summary, config.OLLAMA_ENABLED ? 0.8 : 0.6, config.OLLAMA_ENABLED ? config.OLLAMA_MODEL : "builtin-feedback-v1"]);
+         summary, evidenceConfidence, generatedSummary ? config.OLLAMA_MODEL : "builtin-feedback-v1"]);
       await client.query("INSERT INTO research.observation_evidence (observation_id, evidence_item_id) VALUES ($1, $2)",
         [observation.rows[0].id, evidenceId]);
+    }
+    await client.query(
+      `INSERT INTO research.decisions
+        (workspace_id, project_id, decision_type, status, rationale, decided_by, metadata)
+       VALUES ($1,$2,'research-policy',$3,$4,$5,$6)`,
+      [workspaceId, projectId, policy.decision.outcome.toLowerCase(), policy.decision.reasons.join(", "),
+       policy.provider === "drools" ? "kie:research-policy" : "builtin:research-policy",
+       { artifact_id: artifactId, processing_run_id: initial.runId, input: policyInput,
+         decision: policy.decision, provider: policy.provider, error: policy.error ?? null }]);
+    if (policy.decision.opportunityScore > 0) {
+      await client.query(
+        `INSERT INTO research.signals
+          (workspace_id, project_id, entity_id, signal_type, direction, value,
+           normalized_value, confidence, inputs, model_ref)
+         VALUES ($1,$2,$3,'rule-opportunity-score',$4,$5,$6,$7,$8,$9)`,
+        [workspaceId, projectId, entityIds[0] ?? null,
+         policy.decision.opportunityScore >= 60 ? "up" : "flat",
+         policy.decision.opportunityScore, policy.decision.opportunityScore / 100,
+         evidenceConfidence, { artifact_id: artifactId, reasons: policy.decision.reasons },
+         policy.decision.ruleVersion]);
+    }
+    if (policy.decision.promoteInvestigation) {
+      const existingFinding = await client.query(
+        `SELECT f.id FROM research.findings f
+         JOIN research.finding_evidence fe ON fe.finding_id = f.id
+         JOIN research.evidence_items ei ON ei.id = fe.evidence_item_id
+         WHERE f.project_id = $1 AND f.finding_type = 'opportunity-candidate'
+           AND ei.artifact_id = $2 LIMIT 1`, [projectId, artifactId]);
+      const priority = policy.decision.opportunityScore >= 85 ? "urgent"
+        : policy.decision.opportunityScore >= 70 ? "high" : "medium";
+      const findingId = (existingFinding.rows[0]?.id as string | undefined) ?? randomUUID();
+      if (existingFinding.rowCount === 1) {
+        await client.query(
+          `UPDATE research.findings SET title = $2, thesis = $3, priority = $4,
+             current_score = $5, score_version = $6, evidence_count = 1,
+             metrics = $7, last_seen_at = now(), updated_at = now() WHERE id = $1`,
+          [findingId, initial.artifact.title ?? "Rule-promoted research opportunity", summary,
+           priority, policy.decision.opportunityScore, policy.decision.ruleVersion,
+           { artifact_id: artifactId, source_type: initial.artifact.source_type_key,
+             policy_provider: policy.provider, reasons: policy.decision.reasons }]);
+      } else {
+        await client.query(
+          `INSERT INTO research.findings
+            (id, workspace_id, project_id, finding_type, title, thesis, status,
+             priority, current_score, score_version, evidence_count, metrics)
+           VALUES ($1,$2,$3,'opportunity-candidate',$4,$5,'candidate',$6,$7,$8,1,$9)`,
+          [findingId, workspaceId, projectId,
+           initial.artifact.title ?? "Rule-promoted research opportunity", summary,
+           priority, policy.decision.opportunityScore, policy.decision.ruleVersion,
+           { artifact_id: artifactId, source_type: initial.artifact.source_type_key,
+             policy_provider: policy.provider, reasons: policy.decision.reasons }]);
+        await client.query(
+          `INSERT INTO research.finding_evidence (finding_id, evidence_item_id, weight, rationale)
+           VALUES ($1,$2,1,$3) ON CONFLICT DO NOTHING`,
+          [findingId, evidenceId, policy.decision.reasons.join(", ")]);
+      }
     }
     if (vector) {
       await client.query(
@@ -142,13 +235,16 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
         (workspace_id, project_id, artifact_id, processing_run_id, analysis_type, analysis_version,
          summary_text, result, confidence, model_ref, content_sha256)
        VALUES ($1, $2, $3, $4, 'research-analysis', '1.0.0', $5, $6, $7, $8, $9)`,
-      [workspaceId, projectId, artifactId, initial.runId, summary, { concepts, classifications },
-       config.OLLAMA_ENABLED ? 0.8 : 0.6, config.OLLAMA_ENABLED ? config.OLLAMA_MODEL : "deterministic", digest(summary)]);
+      [workspaceId, projectId, artifactId, initial.runId, summary,
+       { concepts, classifications: emittedClassifications, policy: policy.decision, policy_provider: policy.provider },
+       evidenceConfidence, generatedSummary ? config.OLLAMA_MODEL : "deterministic", digest(summary)]);
     for (const entityId of entityIds) await updateConceptMetric(client, workspaceId, projectId, entityId);
     await client.query(
       `UPDATE research.processing_runs SET status = 'succeeded', finished_at = now(), output_sha256 = $2,
-       metrics = $3 WHERE id = $1`, [initial.runId, digest(JSON.stringify({ summary, concepts, classifications })),
-       { concept_count: concepts.length, classifications, embedding_dimensions: vector?.length ?? 0 }]);
+       metrics = $3 WHERE id = $1`, [initial.runId, digest(JSON.stringify({ summary, concepts, classifications: emittedClassifications, policy: policy.decision })),
+       { concept_count: concepts.length, classifications: emittedClassifications, embedding_dimensions: vector?.length ?? 0,
+         policy_provider: policy.provider, policy_outcome: policy.decision.outcome,
+         opportunity_score: policy.decision.opportunityScore, promote_investigation: policy.decision.promoteInvestigation }]);
   });
 
   await publishEvent({

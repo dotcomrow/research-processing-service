@@ -19,7 +19,12 @@ const schema = z.object({
   OLLAMA_MODEL: z.string().default("qwen3:14b"),
   OLLAMA_EMBEDDING_ENABLED: booleanValue,
   OLLAMA_EMBEDDING_MODEL: z.string().default("nomic-embed-text"),
-  OLLAMA_TIMEOUT_MS: z.coerce.number().int().positive().default(120000)
+  OLLAMA_TIMEOUT_MS: z.coerce.number().int().positive().default(120000),
+  RESEARCH_RULES_ENABLED: booleanValue,
+  RESEARCH_RULES_BASE_URL: z.string().url().default("http://kie-server-auth-proxy.drools.svc.cluster.local:8080/kie-server/services/rest/server"),
+  RESEARCH_RULES_CONTAINER_ID: z.string().min(1).default("research-policy"),
+  RESEARCH_RULES_SESSION: z.string().min(1).default("research-policy-ksession"),
+  RESEARCH_RULES_TIMEOUT_MS: z.coerce.number().int().positive().default(5000)
 });
 const parsed = schema.parse(process.env);
 export const config = { ...parsed, kafkaBrokers: parsed.KAFKA_BROKERS.split(",").map((value) => value.trim()).filter(Boolean) };
