@@ -23,8 +23,8 @@ Drools container. Rules can choose AI/deterministic summarization, embeddings,
 concept limits, observation thresholds, opportunity scores, priority, revisit
 timing, and investigation promotion. Every result is recorded in
 `research.decisions`; the worker executes the action plan and uses an audited
-built-in policy when KIE is disabled or unavailable. Keep
-`RESEARCH_RULES_ENABLED=false` until the KJAR is published and STARTED.
+built-in policy when KIE is disabled or unavailable. The deployed configuration
+enables KIE now that `research-policy` is published and STARTED.
 
 ```sh
 cp .env.example .env
