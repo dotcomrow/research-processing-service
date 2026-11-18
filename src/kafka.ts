@@ -21,6 +21,7 @@ export type ResearchEvent = {
   event_type: string;
   workspace_id: string;
   project_id: string | null;
+  actor_principal_id?: string | null;
   correlation_id: string;
   idempotency_key: string;
   payload: Record<string, unknown>;
@@ -29,10 +30,12 @@ export type ResearchEvent = {
 export async function publishEvent(input: {
   topic: string; eventType: string; workspaceId: string; projectId: string;
   correlationId: string; causationId: string; idempotencyKey: string; payload: Record<string, unknown>;
+  actorPrincipalId: string;
 }): Promise<void> {
   const event = {
-    event_id: randomUUID(), event_type: input.eventType, schema_version: "1.0.0", occurred_at: new Date().toISOString(),
+    event_id: randomUUID(), event_type: input.eventType, schema_version: "1.1.0", occurred_at: new Date().toISOString(),
     workspace_id: input.workspaceId, project_id: input.projectId, domain_pack_key: "core", domain_pack_version: "1.0.0",
+    actor_principal_id: input.actorPrincipalId,
     correlation_id: input.correlationId, causation_id: input.causationId, idempotency_key: input.idempotencyKey,
     producer: "research-processing-service", payload: input.payload
   };

@@ -11,17 +11,6 @@ async function post(path: string, body: Record<string, unknown>): Promise<unknow
   return response.json();
 }
 
-export async function generate(prompt: string): Promise<string | null> {
-  if (!config.OLLAMA_ENABLED) return null;
-  try {
-    const result = await post("/api/generate", { model: config.OLLAMA_MODEL, prompt, stream: false, options: { temperature: 0.1 } }) as { response?: unknown };
-    return typeof result.response === "string" && result.response.trim() ? result.response.trim() : null;
-  } catch (error) {
-    console.warn("[research-processing-service] Ollama generation unavailable", error instanceof Error ? error.message : error);
-    return null;
-  }
-}
-
 export async function embed(input: string): Promise<number[] | null> {
   if (!config.OLLAMA_EMBEDDING_ENABLED) return null;
   try {
