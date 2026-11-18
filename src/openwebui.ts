@@ -31,12 +31,27 @@ function completionText(value: unknown): string | null {
   return candidates.find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0)?.trim() ?? null;
 }
 
-async function persistChat(token: string, input: { title: string; prompt: string; answer: string; metadata: JsonRecord }): Promise<string | null> {
+async function addChatTag(token: string, chatId: string, name: string): Promise<void> {
+  await jsonRequest(`${config.OPENWEBUI_BASE_URL.replace(/\/$/, "")}/api/v1/chats/${encodeURIComponent(chatId)}/tags`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({ name })
+  });
+}
+
+async function persistChat(token: string, input: {
+  title: string;
+  prompt: string;
+  chatUserMessage?: string;
+  answer: string;
+  metadata: JsonRecord;
+  tags?: string[];
+}): Promise<string | null> {
   const createdAt = Math.floor(Date.now() / 1000);
   const userMessageId = randomUUID();
   const assistantMessageId = randomUUID();
   const messages = {
-    [userMessageId]: { id: userMessageId, parentId: null, childrenIds: [assistantMessageId], role: "user", content: input.prompt, timestamp: createdAt },
+    [userMessageId]: { id: userMessageId, parentId: null, childrenIds: [assistantMessageId], role: "user", content: input.chatUserMessage ?? input.prompt, timestamp: createdAt },
     [assistantMessageId]: { id: assistantMessageId, parentId: userMessageId, childrenIds: [], role: "assistant", content: input.answer, model: config.OLLAMA_MODEL, timestamp: createdAt }
   };
   const result = record(await jsonRequest(`${config.OPENWEBUI_BASE_URL.replace(/\/$/, "")}/api/v1/chats/new`, {
@@ -49,20 +64,32 @@ async function persistChat(token: string, input: { title: string; prompt: string
         params: {},
         messages: Object.values(messages),
         history: { messages, currentId: assistantMessageId },
-        tags: ["suncoast-research"],
+        tags: input.tags ?? ["suncoast-research"],
         timestamp: Date.now()
       },
       variables: input.metadata
     })
   }));
-  return typeof result.id === "string" ? result.id : null;
+  const chatId = typeof result.id === "string" ? result.id : null;
+  if (!chatId) return null;
+  for (const tag of input.tags ?? ["suncoast-research"]) {
+    try {
+      await addChatTag(token, chatId, tag);
+    } catch (error) {
+      console.warn("[research-processing-service] unable to index OpenWebUI chat tag", tag,
+        error instanceof Error ? error.message : error);
+    }
+  }
+  return chatId;
 }
 
 export async function generateForUser(input: {
   openWebUiUserId: string | null;
   title: string;
   prompt: string;
+  chatUserMessage?: string;
   metadata: JsonRecord;
+  tags?: string[];
 }): Promise<{ text: string; chatId: string | null } | null> {
   if (!config.OPENWEBUI_ENABLED || !input.openWebUiUserId) return null;
   try {
@@ -79,7 +106,14 @@ export async function generateForUser(input: {
     });
     const text = completionText(completion);
     if (!text) throw new Error("OpenWebUI completion returned no answer text");
-    const chatId = await persistChat(token, { title: input.title, prompt: input.prompt, answer: text, metadata: input.metadata });
+    const chatId = await persistChat(token, {
+      title: input.title,
+      prompt: input.prompt,
+      chatUserMessage: input.chatUserMessage,
+      answer: text,
+      metadata: input.metadata,
+      tags: input.tags
+    });
     return { text, chatId };
   } catch (error) {
     console.warn("[research-processing-service] user-scoped OpenWebUI generation unavailable", error instanceof Error ? error.message : error);

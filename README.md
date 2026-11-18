@@ -15,6 +15,12 @@ The initial worker:
 - updates daily concept metrics;
 - performs keyword evidence retrieval and generates cited answers.
 
+User-scoped generated questions and answers are persisted as OpenWebUI chats.
+The chat variables retain workspace/project correlation, model confidence, and
+the evidence citation payload used by the research MFE. Yugabyte remains the
+processing ledger and durable research/evidence store, but it is not the GUI's
+question-and-answer history source.
+
 AI calls are optional. Deterministic summaries, classifications, concepts, and
 answers keep the pipeline usable when Ollama or a requested model is not ready.
 

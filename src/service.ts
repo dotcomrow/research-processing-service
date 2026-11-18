@@ -351,11 +351,31 @@ async function handleQuestion(event: ResearchEvent): Promise<void> {
     correlationId: event.correlation_id, status: "running" });
 
   const evidencePrompt = retrieved.evidence.map((item, index) => `[${index + 1}] ${item.title ?? "Source"}: ${item.excerpt}`).join("\n\n");
+  const answerConfidence = retrieved.evidence.length > 0 ? 0.8 : 0.2;
+  const openWebUiCitations = retrieved.evidence.map((item, index) => ({
+    ordinal: index + 1,
+    evidence_item_id: item.id,
+    excerpt: item.excerpt,
+    artifact_title: item.title,
+    canonical_url: item.canonical_url
+  }));
   const generatedResult = await generateForUser({
     openWebUiUserId: retrieved.openWebUiUserId,
     title: `Research answer: ${retrieved.question}`,
     prompt: `Answer the question using only the numbered evidence. Cite sources as [1], [2], and so on. If evidence is insufficient, say so.\n\nQuestion: ${retrieved.question}\n\nEvidence:\n${evidencePrompt.slice(0, 24000)}`,
-    metadata: { workspace_id: workspaceId, project_id: projectId, question_id: questionId, actor_principal_id: retrieved.actorPrincipalId }
+    chatUserMessage: retrieved.question,
+    metadata: {
+      kind: "research-answer",
+      workspace_id: workspaceId,
+      project_id: projectId,
+      question_id: questionId,
+      question_text: retrieved.question,
+      actor_principal_id: retrieved.actorPrincipalId,
+      model_ref: config.OLLAMA_MODEL,
+      confidence: answerConfidence,
+      citations: openWebUiCitations
+    },
+    tags: ["suncoast-research", "suncoast-research-answer", `suncoast-project-${projectId}`, `suncoast-question-${questionId}`]
   });
   const generated = generatedResult?.text ?? null;
   const fallback = retrieved.evidence.length > 0
@@ -374,7 +394,7 @@ async function handleQuestion(event: ResearchEvent): Promise<void> {
          model_ref = EXCLUDED.model_ref, confidence = EXCLUDED.confidence, status = 'ready',
          generated_for = EXCLUDED.generated_for, openwebui_chat_id = EXCLUDED.openwebui_chat_id`,
       [id, questionId, retrieved.retrievalId, answer, generated ? config.OLLAMA_MODEL : "deterministic-evidence-v1",
-       retrieved.evidence.length > 0 ? (generated ? 0.8 : 0.6) : 0.2,
+       retrieved.evidence.length > 0 ? (generated ? answerConfidence : 0.6) : answerConfidence,
        retrieved.actorPrincipalId, generatedResult?.chatId ?? null]);
     const answerResult = await client.query("SELECT id FROM research.generated_answers WHERE question_id = $1 AND answer_version = 1", [questionId]);
     const actualId = answerResult.rows[0].id as string;
