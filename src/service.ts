@@ -123,7 +123,10 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
       `INSERT INTO research.processing_runs
         (id, workspace_id, project_id, artifact_id, pipeline_id, idempotency_key, status, started_at, input_sha256, correlation_id, initiated_by)
        VALUES ($1, $2, $3, $4, $5, $6, 'running', now(), $7, $8, $9)
-       ON CONFLICT (artifact_id, pipeline_id, idempotency_key) DO NOTHING RETURNING id`,
+       ON CONFLICT (artifact_id, pipeline_id, idempotency_key) DO UPDATE
+       SET status = 'running', started_at = now(), finished_at = NULL, error_summary = NULL
+       WHERE processing_runs.status <> 'succeeded'
+       RETURNING id`,
       [runId, workspaceId, projectId, artifactId, pipelineId, event.idempotency_key, artifact.content_sha256, event.correlation_id,
        actorPrincipalId]);
     return inserted.rowCount === 1 ? { artifact, content, runId, actorPrincipalId, openWebUiUserId } : null;
