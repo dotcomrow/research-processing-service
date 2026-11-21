@@ -67,9 +67,20 @@ spec:
             runAsUser: 0
             runAsGroup: 0
             allowPrivilegeEscalation: false
-          startupProbe: { tcpSocket: { port: db-tunnel }, periodSeconds: 2, failureThreshold: 45 }
-          readinessProbe: { tcpSocket: { port: db-tunnel }, periodSeconds: 10, timeoutSeconds: 2 }
-          livenessProbe: { tcpSocket: { port: db-tunnel }, periodSeconds: 20, timeoutSeconds: 2, failureThreshold: 3 }
+          startupProbe: &dbTunnelProbe
+            exec:
+              command: ["/bin/sh", "-c", "reply=$(printf '\\000\\000\\000\\010\\004\\322\\026/' | nc -w 2 127.0.0.1 15432 | od -An -tx1 | tr -d ' \\n' || true); [ \"$reply\" = 53 ] || [ \"$reply\" = 4e ]"]
+            periodSeconds: 2
+            failureThreshold: 45
+          readinessProbe:
+            <<: *dbTunnelProbe
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            <<: *dbTunnelProbe
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
       volumes:
         - name: db-tunnel-script
           configMap:
