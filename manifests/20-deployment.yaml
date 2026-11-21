@@ -71,6 +71,7 @@ spec:
             exec:
               command: ["/bin/sh", "-c", "reply=$(printf '\\000\\000\\000\\010\\004\\322\\026/' | nc -w 2 127.0.0.1 15432 | od -An -tx1 | tr -d ' \\n' || true); [ \"$reply\" = 53 ] || [ \"$reply\" = 4e ]"]
             periodSeconds: 2
+            timeoutSeconds: 3
             failureThreshold: 45
           readinessProbe:
             <<: *dbTunnelProbe
