@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { FailureCircuit } from "./circuit.js";
 import { config } from "./config.js";
 
 type JsonRecord = Record<string, unknown>;
@@ -7,18 +8,20 @@ function record(value: unknown): JsonRecord {
   return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : {};
 }
 
-async function jsonRequest(url: string, init: RequestInit): Promise<unknown> {
-  const response = await fetch(url, { ...init, signal: AbortSignal.timeout(config.OLLAMA_TIMEOUT_MS) });
+const generationCircuit = new FailureCircuit();
+
+async function jsonRequest(url: string, init: RequestInit, timeoutMs = config.OLLAMA_TIMEOUT_MS): Promise<unknown> {
+  const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
   if (!response.ok) throw new Error(`OpenWebUI ${new URL(url).pathname} returned HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`);
   return response.json();
 }
 
-async function userToken(userId: string): Promise<string> {
+async function userToken(userId: string, timeoutMs: number): Promise<string> {
   const result = record(await jsonRequest(`${config.OPENWEBUI_AUTH_BRIDGE_URL.replace(/\/$/, "")}/internal/token`, {
     method: "POST",
     headers: { "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({ user_id: userId })
-  }));
+  }, timeoutMs));
   if (typeof result.access_token !== "string" || !result.access_token) throw new Error("OpenWebUI internal token response is missing access_token");
   return result.access_token;
 }
@@ -31,12 +34,12 @@ function completionText(value: unknown): string | null {
   return candidates.find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0)?.trim() ?? null;
 }
 
-async function addChatTag(token: string, chatId: string, name: string): Promise<void> {
+async function addChatTag(token: string, chatId: string, name: string, timeoutMs: number): Promise<void> {
   await jsonRequest(`${config.OPENWEBUI_BASE_URL.replace(/\/$/, "")}/api/v1/chats/${encodeURIComponent(chatId)}/tags`, {
     method: "POST",
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" },
     body: JSON.stringify({ name })
-  });
+  }, timeoutMs);
 }
 
 async function persistChat(token: string, input: {
@@ -46,6 +49,7 @@ async function persistChat(token: string, input: {
   answer: string;
   metadata: JsonRecord;
   tags?: string[];
+  timeoutMs: number;
 }): Promise<string | null> {
   const createdAt = Math.floor(Date.now() / 1000);
   const userMessageId = randomUUID();
@@ -69,12 +73,12 @@ async function persistChat(token: string, input: {
       },
       variables: input.metadata
     })
-  }));
+  }, input.timeoutMs));
   const chatId = typeof result.id === "string" ? result.id : null;
   if (!chatId) return null;
   for (const tag of input.tags ?? ["suncoast-research"]) {
     try {
-      await addChatTag(token, chatId, tag);
+      await addChatTag(token, chatId, tag, input.timeoutMs);
     } catch (error) {
       console.warn("[research-processing-service] unable to index OpenWebUI chat tag", tag,
         error instanceof Error ? error.message : error);
@@ -90,10 +94,16 @@ export async function generateForUser(input: {
   chatUserMessage?: string;
   metadata: JsonRecord;
   tags?: string[];
+  failureScope?: string;
+  timeoutMs?: number;
+  failureCooldownMs?: number;
 }): Promise<{ text: string; chatId: string | null } | null> {
   if (!config.OPENWEBUI_ENABLED || !input.openWebUiUserId) return null;
+  const failureScope = input.failureScope ?? "default";
+  if (generationCircuit.isOpen(failureScope)) return null;
+  const timeoutMs = input.timeoutMs ?? config.OLLAMA_TIMEOUT_MS;
   try {
-    const token = await userToken(input.openWebUiUserId);
+    const token = await userToken(input.openWebUiUserId, timeoutMs);
     const completion = await jsonRequest(`${config.OPENWEBUI_BASE_URL.replace(/\/$/, "")}/api/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" },
@@ -103,7 +113,7 @@ export async function generateForUser(input: {
         stream: false,
         metadata: input.metadata
       })
-    });
+    }, timeoutMs);
     const text = completionText(completion);
     if (!text) throw new Error("OpenWebUI completion returned no answer text");
     const chatId = await persistChat(token, {
@@ -112,10 +122,16 @@ export async function generateForUser(input: {
       chatUserMessage: input.chatUserMessage,
       answer: text,
       metadata: input.metadata,
-      tags: input.tags
+      tags: input.tags,
+      timeoutMs
     });
+    generationCircuit.recordSuccess(failureScope);
     return { text, chatId };
   } catch (error) {
+    generationCircuit.recordFailure(
+      failureScope,
+      input.failureCooldownMs ?? config.OPENWEBUI_FAILURE_COOLDOWN_MS
+    );
     console.warn("[research-processing-service] user-scoped OpenWebUI generation unavailable", error instanceof Error ? error.message : error);
     return null;
   }

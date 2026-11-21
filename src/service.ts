@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import type { PoolClient } from "pg";
 import { classifyFeedback, deterministicSummary, extractConcepts, questionTerms } from "./analysis.js";
 import { config } from "./config.js";
+import { processResearchMessage, withPeriodicHeartbeat } from "./consumer.js";
 import { pool, withWorkspace } from "./db.js";
 import { consumer, producer, publishEvent, type ResearchEvent } from "./kafka.js";
 import { embed } from "./ollama.js";
@@ -10,6 +11,7 @@ import { generateForUser } from "./openwebui.js";
 import { evaluateResearchPolicy } from "./rules.js";
 
 let kafkaReady = false;
+let kafkaFatal = false;
 
 function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -159,7 +161,10 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
       openWebUiUserId: initial.openWebUiUserId,
       title: `Research summary: ${initial.artifact.title ?? artifactId}`,
       prompt: `Summarize this source as factual research evidence. Do not invent claims. Keep important complaints, requests, strengths, and numbers.\n\n${initial.content.slice(0, 24000)}`,
-      metadata: { workspace_id: workspaceId, project_id: projectId, artifact_id: artifactId, actor_principal_id: initial.actorPrincipalId }
+      metadata: { workspace_id: workspaceId, project_id: projectId, artifact_id: artifactId, actor_principal_id: initial.actorPrincipalId },
+      failureScope: "artifact-summary",
+      timeoutMs: config.OPENWEBUI_ARTIFACT_TIMEOUT_MS,
+      failureCooldownMs: config.OPENWEBUI_FAILURE_COOLDOWN_MS
     })
     : null;
   const generatedSummary = generatedSummaryResult?.text ?? null;
@@ -470,7 +475,10 @@ async function recordFailure(event: ResearchEvent, topic: string, error: unknown
 }
 
 const healthServer = createServer(async (req, res) => {
-  if (req.url === "/healthz") return void res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
+  if (req.url === "/healthz") {
+    const status = kafkaFatal ? 500 : 200;
+    return void res.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify({ ok: !kafkaFatal }));
+  }
   if (req.url === "/readyz") {
     try {
       await pool.query("SELECT 1");
@@ -484,19 +492,25 @@ async function main(): Promise<void> {
   await producer.connect();
   await consumer.connect();
   await consumer.subscribe({ topics: ["research.artifact.ingested.v1", "research.question.commands.v1"], fromBeginning: false });
-  kafkaReady = true;
-  await consumer.run({ eachMessage: async ({ topic, message }) => {
-    if (!message.value) return;
-    const event = JSON.parse(message.value.toString("utf8")) as ResearchEvent;
-    try {
-      if (topic === "research.artifact.ingested.v1") await handleArtifact(event);
-      else await handleQuestion(event);
-    } catch (error) {
-      await recordFailure(event, topic, error).catch((recordError) => {
-        console.error("[research-processing-service] failed to record processing error", recordError);
-      });
-      throw error;
-    }
+  consumer.on(consumer.events.GROUP_JOIN, () => {
+    kafkaReady = true;
+    kafkaFatal = false;
+  });
+  consumer.on(consumer.events.STOP, () => { kafkaReady = false; });
+  consumer.on(consumer.events.CRASH, ({ payload }) => {
+    kafkaReady = false;
+    kafkaFatal = !payload.restart;
+    console.error("[research-processing-service] Kafka consumer crashed", payload.error);
+  });
+  await consumer.run({ eachMessage: async ({ topic, message, heartbeat }) => {
+    await withPeriodicHeartbeat(
+      () => processResearchMessage(
+        message.value,
+        (event) => topic === "research.artifact.ingested.v1" ? handleArtifact(event) : handleQuestion(event),
+        (event, error) => recordFailure(event, topic, error)
+      ),
+      heartbeat
+    );
   }});
 }
 void main().catch((error) => { console.error("[research-processing-service] fatal", error); process.exitCode = 1; });

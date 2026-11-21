@@ -15,6 +15,10 @@ data:
   OLLAMA_EMBEDDING_MODEL: "nomic-embed-text"
   OLLAMA_TIMEOUT_MS: "120000"
   OPENWEBUI_ENABLED: "true"
+  # Artifact ingestion must fall back quickly when a user-scoped model is slow
+  # or unavailable; question answering retains the longer OLLAMA_TIMEOUT_MS.
+  OPENWEBUI_ARTIFACT_TIMEOUT_MS: "10000"
+  OPENWEBUI_FAILURE_COOLDOWN_MS: "300000"
   OPENWEBUI_BASE_URL: "http://open-webui.ollama.svc.cluster.local:80"
   OPENWEBUI_AUTH_BRIDGE_URL: "http://openwebui-auth-bridge.ollama.svc.cluster.local:8080"
   # research-policy is published and STARTED on both KIE servers.
