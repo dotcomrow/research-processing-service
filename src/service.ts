@@ -129,7 +129,8 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
        RETURNING id`,
       [runId, workspaceId, projectId, artifactId, pipelineId, event.idempotency_key, artifact.content_sha256, event.correlation_id,
        actorPrincipalId]);
-    return inserted.rowCount === 1 ? { artifact, content, runId, actorPrincipalId, openWebUiUserId } : null;
+    const processingRunId = inserted.rows[0]?.id as string | undefined;
+    return processingRunId ? { artifact, content, runId: processingRunId, actorPrincipalId, openWebUiUserId } : null;
   });
   if (!initial) return;
   await recordAction({ workspaceId, projectId, actorPrincipalId: initial.actorPrincipalId,
