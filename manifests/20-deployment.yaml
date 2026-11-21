@@ -19,6 +19,7 @@ spec:
       labels: { app.kubernetes.io/name: research-processing-service }
       annotations:
         linkerd.io/inject: "enabled"
+        config.linkerd.io/skip-outbound-ports: "22"
         platform.suncoast.systems/image-revision: "74c93680f9958cca5a9aeac7da30a3aa2fb83611"
     spec:
       serviceAccountName: research-processing-service
@@ -49,3 +50,28 @@ spec:
           startupProbe: { httpGet: { path: /healthz, port: health }, periodSeconds: 5, failureThreshold: 30 }
           readinessProbe: { httpGet: { path: /readyz, port: health }, periodSeconds: 10, timeoutSeconds: 3 }
           livenessProbe: { httpGet: { path: /healthz, port: health }, periodSeconds: 20, timeoutSeconds: 3 }
+        - name: db-tunnel
+          image: alpine:3.20
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "/db-tunnel/start.sh"]
+          env:
+            - { name: DB_TUNNEL_HOST, valueFrom: { secretKeyRef: { name: research-db-tunnel, key: DB_TUNNEL_HOST } } }
+            - { name: DB_TUNNEL_PRIVATE_KEY_B64, valueFrom: { secretKeyRef: { name: research-db-tunnel, key: DB_TUNNEL_PRIVATE_KEY_B64 } } }
+            - { name: DB_TUNNEL_LOCAL_PORT, value: "15432" }
+            - { name: DB_TUNNEL_REMOTE_PORT, value: "5432" }
+          ports: [{ name: db-tunnel, containerPort: 15432 }]
+          volumeMounts:
+            - { name: db-tunnel-script, mountPath: /db-tunnel, readOnly: true }
+          securityContext:
+            runAsNonRoot: false
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+          startupProbe: { tcpSocket: { port: db-tunnel }, periodSeconds: 2, failureThreshold: 45 }
+          readinessProbe: { tcpSocket: { port: db-tunnel }, periodSeconds: 10, timeoutSeconds: 2 }
+          livenessProbe: { tcpSocket: { port: db-tunnel }, periodSeconds: 20, timeoutSeconds: 2, failureThreshold: 3 }
+      volumes:
+        - name: db-tunnel-script
+          configMap:
+            name: research-db-tunnel
+            defaultMode: 0555
