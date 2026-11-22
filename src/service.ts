@@ -8,7 +8,7 @@ import { pool, withWorkspace } from "./db.js";
 import { consumer, producer, publishEvent, type ResearchEvent } from "./kafka.js";
 import { embed } from "./ollama.js";
 import { generateForUser } from "./openwebui.js";
-import { evaluateResearchPolicy } from "./rules.js";
+import { evaluateResearchPolicy, type ProjectPolicyRule } from "./rules.js";
 
 let kafkaReady = false;
 let kafkaFatal = false;
@@ -30,6 +30,111 @@ function eventActor(event: ResearchEvent, fallback?: string | null): string {
   const actor = event.actor_principal_id ?? fallback;
   if (!actor) throw new Error("research event lacks actor_principal_id");
   return actor;
+}
+
+type EvidenceConvergence = {
+  complaintCount: number;
+  featureRequestCount: number;
+  strengthCount: number;
+  sourceConnectionIds: string[];
+};
+
+async function loadEvidenceConvergence(
+  workspaceId: string,
+  projectId: string,
+  conceptKeys: string[]
+): Promise<EvidenceConvergence> {
+  if (conceptKeys.length === 0) {
+    return { complaintCount: 0, featureRequestCount: 0, strengthCount: 0, sourceConnectionIds: [] };
+  }
+  return withWorkspace(workspaceId, async (client) => {
+    const result = await client.query<{
+      complaint_count: number;
+      feature_request_count: number;
+      strength_count: number;
+      source_connection_ids: string[];
+    }>(
+      `WITH matched_entities AS (
+         SELECT id FROM research.entities
+         WHERE workspace_id = $1 AND entity_type = 'concept' AND entity_key = ANY($3::text[])
+       )
+       SELECT
+         (SELECT count(*)::int FROM research.observations o
+          WHERE o.project_id = $2 AND o.entity_id IN (SELECT id FROM matched_entities)
+            AND o.observation_type = 'complaint') AS complaint_count,
+         (SELECT count(*)::int FROM research.observations o
+          WHERE o.project_id = $2 AND o.entity_id IN (SELECT id FROM matched_entities)
+            AND o.observation_type = 'feature-request') AS feature_request_count,
+         (SELECT count(*)::int FROM research.observations o
+          WHERE o.project_id = $2 AND o.entity_id IN (SELECT id FROM matched_entities)
+            AND o.observation_type = 'strength') AS strength_count,
+         ARRAY(
+           SELECT DISTINCT a.source_connection_id::text
+           FROM research.entity_mentions em
+           JOIN research.artifacts a ON a.id = em.artifact_id
+           WHERE em.project_id = $2 AND em.entity_id IN (SELECT id FROM matched_entities)
+         ) AS source_connection_ids`,
+      [workspaceId, projectId, conceptKeys]
+    );
+    const row = result.rows[0];
+    return {
+      complaintCount: row?.complaint_count ?? 0,
+      featureRequestCount: row?.feature_request_count ?? 0,
+      strengthCount: row?.strength_count ?? 0,
+      sourceConnectionIds: row?.source_connection_ids ?? []
+    };
+  });
+}
+
+async function loadProjectPolicyRules(workspaceId: string, projectId: string): Promise<ProjectPolicyRule[]> {
+  return withWorkspace(workspaceId, async (client) => {
+    const result = await client.query<{
+      rule_key: string;
+      version: number;
+      decision_point: string;
+      conditions: unknown;
+      actions: unknown;
+    }>(
+      `SELECT rule_key, version, decision_point, conditions, actions
+       FROM research.project_policy_rules
+       WHERE project_id = $1 AND status = 'active'
+       ORDER BY sort_order, rule_key`, [projectId]
+    );
+    return result.rows.map((row) => {
+      const conditions = record(row.conditions);
+      const actions = record(row.actions);
+      const maximumRating = conditions.maximum_rating;
+      const minimumConfidence = actions.minimum_confidence;
+      const useAiSummary = actions.use_ai_summary;
+      return {
+        ruleKey: row.rule_key,
+        version: Number(row.version),
+        decisionPoint: row.decision_point,
+        minimumComplaints: numeric(conditions.minimum_complaints),
+        minimumFeatureRequests: numeric(conditions.minimum_feature_requests),
+        minimumStrengths: numeric(conditions.minimum_strengths),
+        minimumDistinctSources: numeric(conditions.minimum_distinct_sources),
+        minimumRatingCount: numeric(conditions.minimum_rating_count),
+        maximumRating: maximumRating === null || maximumRating === undefined ? null : numeric(maximumRating),
+        minimumEngagementScore: numeric(conditions.minimum_engagement_score),
+        sourceTypes: Array.isArray(conditions.source_types)
+          ? conditions.source_types.filter((value): value is string => typeof value === "string")
+          : [],
+        baseScore: numeric(actions.base_score),
+        complaintWeight: numeric(actions.complaint_weight),
+        featureRequestWeight: numeric(actions.feature_request_weight),
+        sourceWeight: numeric(actions.source_weight),
+        strengthWeight: numeric(actions.strength_weight),
+        maximumScoreContribution: numeric(actions.maximum_score_contribution, 100),
+        priority: numeric(actions.priority, 100),
+        revisitHours: numeric(actions.revisit_hours, 168),
+        minimumConfidence: minimumConfidence === null || minimumConfidence === undefined ? null : numeric(minimumConfidence),
+        useAiSummary: typeof useAiSummary === "boolean" ? useAiSummary : null,
+        promoteImmediately: actions.promote_immediately === true,
+        reason: typeof actions.reason === "string" ? actions.reason : row.rule_key
+      };
+    });
+  });
 }
 
 async function recordAction(input: {
@@ -96,7 +201,180 @@ async function updateConceptMetric(client: PoolClient, workspaceId: string, proj
        computed_at = now()`, [workspaceId, projectId, entityId]);
 }
 
+async function handlePolicyReevaluation(event: ResearchEvent): Promise<void> {
+  const workspaceId = event.workspace_id;
+  const projectId = event.project_id;
+  const artifactId = event.payload.artifact_id;
+  if (!workspaceId || !projectId || typeof artifactId !== "string") throw new Error("policy reevaluation lacks required identifiers");
+  const actorPrincipalId = eventActor(event);
+  const initial = await withWorkspace(workspaceId, async (client) => {
+    const result = await client.query(
+      `SELECT a.id, a.title, a.artifact_type, a.source_connection_id, a.source_metadata,
+              a.content_sha256, sc.source_type_key,
+              analysis.summary_text, analysis.result AS analysis_result,
+              evidence.id AS evidence_id,
+              primary_entity.id AS entity_id, primary_entity.display_name AS entity_name
+       FROM research.artifacts a
+       JOIN research.source_connections sc ON sc.id = a.source_connection_id
+       JOIN LATERAL (
+         SELECT aa.summary_text, aa.result
+         FROM research.artifact_analyses aa WHERE aa.artifact_id = a.id
+         ORDER BY aa.created_at DESC LIMIT 1
+       ) analysis ON true
+       JOIN LATERAL (
+         SELECT ei.id FROM research.evidence_items ei WHERE ei.artifact_id = a.id
+         ORDER BY ei.created_at DESC LIMIT 1
+       ) evidence ON true
+       LEFT JOIN LATERAL (
+         SELECT e.id, e.display_name
+         FROM research.entity_mentions em JOIN research.entities e ON e.id = em.entity_id
+         WHERE em.artifact_id = a.id ORDER BY em.created_at, e.id LIMIT 1
+       ) primary_entity ON true
+       WHERE a.id = $1 AND a.project_id = $2 AND a.deleted_at IS NULL`,
+      [artifactId, projectId]
+    );
+    const artifact = result.rows[0] as {
+      id: string; title: string | null; artifact_type: string; source_connection_id: string;
+      source_metadata: unknown; content_sha256: string; source_type_key: string;
+      summary_text: string | null; analysis_result: unknown; evidence_id: string;
+      entity_id: string | null; entity_name: string | null;
+    } | undefined;
+    if (!artifact) throw new Error("analyzed artifact unavailable for policy reevaluation");
+    const pipelineId = await ensurePipeline(client, workspaceId, projectId);
+    const runId = randomUUID();
+    const inserted = await client.query(
+      `INSERT INTO research.processing_runs
+        (id, workspace_id, project_id, artifact_id, pipeline_id, idempotency_key, status,
+         started_at, input_sha256, correlation_id, initiated_by, metrics)
+       VALUES ($1,$2,$3,$4,$5,$6,'running',now(),$7,$8,$9,$10)
+       ON CONFLICT (artifact_id, pipeline_id, idempotency_key) DO NOTHING
+       RETURNING id`,
+      [runId, workspaceId, projectId, artifactId, pipelineId, event.idempotency_key,
+       artifact.content_sha256, event.correlation_id, actorPrincipalId,
+       { policy_only: true, reevaluation_batch_id: event.payload.reevaluation_batch_id ?? null, recollection: false }]
+    );
+    return inserted.rowCount === 1 ? { artifact, runId } : null;
+  });
+  if (!initial) return;
+
+  const analysisResult = record(initial.artifact.analysis_result);
+  const storedConcepts = Array.isArray(analysisResult.concepts)
+    ? analysisResult.concepts.map(record).filter((concept) => typeof concept.key === "string")
+    : [];
+  const storedClassifications = Array.isArray(analysisResult.classifications)
+    ? analysisResult.classifications.filter((value): value is string => typeof value === "string")
+    : [];
+  const convergence = await loadEvidenceConvergence(
+    workspaceId, projectId, storedConcepts.slice(0, 10).map((concept) => String(concept.key))
+  );
+  const sourceConnectionIds = new Set(convergence.sourceConnectionIds);
+  sourceConnectionIds.add(initial.artifact.source_connection_id);
+  const metadata = record(initial.artifact.source_metadata);
+  const projectPolicyRules = await loadProjectPolicyRules(workspaceId, projectId);
+  const policyInput = {
+    decisionPoint: "artifact-processing",
+    sourceType: initial.artifact.source_type_key,
+    artifactType: initial.artifact.artifact_type,
+    contentLength: initial.artifact.summary_text?.length ?? 0,
+    complaintCount: Math.max(convergence.complaintCount, storedClassifications.includes("complaint") ? 1 : 0),
+    featureRequestCount: Math.max(convergence.featureRequestCount, storedClassifications.includes("feature-request") ? 1 : 0),
+    strengthCount: Math.max(convergence.strengthCount, storedClassifications.includes("strength") ? 1 : 0),
+    conceptCount: storedConcepts.length,
+    distinctSourceCount: sourceConnectionIds.size,
+    ratingCount: numeric(metadata.rating_count ?? metadata.ratingCount),
+    rating: numeric(metadata.rating),
+    price: numeric(metadata.price),
+    engagementScore: numeric(metadata.engagement_score ?? metadata.points ?? metadata.score),
+    confidence: 0.6,
+    aiAvailable: false,
+    embeddingAvailable: false
+  };
+  const policy = await evaluateResearchPolicy(policyInput, projectPolicyRules);
+
+  await withWorkspace(workspaceId, async (client) => {
+    await client.query(
+      `INSERT INTO research.decisions
+        (workspace_id, project_id, decision_type, status, rationale, decided_by, metadata)
+       VALUES ($1,$2,'research-policy',$3,$4,$5,$6)`,
+      [workspaceId, projectId, policy.decision.outcome.toLowerCase(), policy.decision.reasons.join(", "),
+       policy.provider === "drools" ? "kie:research-policy" : "builtin:research-policy",
+       { artifact_id: artifactId, processing_run_id: initial.runId, reevaluation: true,
+         reevaluation_batch_id: event.payload.reevaluation_batch_id ?? null,
+         input: policyInput, decision: policy.decision, provider: policy.provider, error: policy.error ?? null }]
+    );
+    const existingFinding = await client.query<{ id: string; status: string }>(
+      `SELECT id, status FROM research.findings
+       WHERE project_id = $1 AND finding_type = 'opportunity-candidate'
+         AND (($3::uuid IS NOT NULL AND metrics->>'entity_id' = $3::text)
+           OR ($3::uuid IS NULL AND metrics->>'artifact_id' = $2::text))
+       LIMIT 1`, [projectId, artifactId, initial.artifact.entity_id]
+    );
+    const existing = existingFinding.rows[0];
+    const findingMetrics = { artifact_id: artifactId, entity_id: initial.artifact.entity_id,
+      source_type: initial.artifact.source_type_key, policy_provider: policy.provider,
+      reasons: policy.decision.reasons, reevaluated_at: new Date().toISOString() };
+    if (policy.decision.promoteInvestigation) {
+      const findingId = existing?.id ?? randomUUID();
+      const priority = policy.decision.opportunityScore >= 85 ? "urgent"
+        : policy.decision.opportunityScore >= 70 ? "high" : "medium";
+      const title = initial.artifact.entity_name
+        ? `${initial.artifact.entity_name} opportunity`
+        : initial.artifact.title ?? "Rule-promoted research opportunity";
+      if (existing) {
+        await client.query(
+          `UPDATE research.findings SET title = $2, thesis = $3, status = 'candidate', priority = $4,
+             current_score = $5, score_version = $6, metrics = metrics || $7::jsonb,
+             last_seen_at = now(), updated_at = now() WHERE id = $1`,
+          [findingId, title, initial.artifact.summary_text, priority, policy.decision.opportunityScore,
+           policy.decision.ruleVersion, findingMetrics]
+        );
+      } else {
+        await client.query(
+          `INSERT INTO research.findings
+            (id, workspace_id, project_id, finding_type, title, thesis, status,
+             priority, current_score, score_version, evidence_count, metrics)
+           VALUES ($1,$2,$3,'opportunity-candidate',$4,$5,'candidate',$6,$7,$8,1,$9)`,
+          [findingId, workspaceId, projectId, title, initial.artifact.summary_text, priority,
+           policy.decision.opportunityScore, policy.decision.ruleVersion, findingMetrics]
+        );
+      }
+      await client.query(
+        `INSERT INTO research.finding_evidence (finding_id, evidence_item_id, weight, rationale)
+         VALUES ($1,$2,1,$3) ON CONFLICT DO NOTHING`,
+        [findingId, initial.artifact.evidence_id, policy.decision.reasons.join(", ")]
+      );
+      await client.query(
+        `UPDATE research.findings SET evidence_count = (
+           SELECT count(*)::int FROM research.finding_evidence WHERE finding_id = $1
+         ) WHERE id = $1`, [findingId]
+      );
+    } else if (existing && existing.status !== "promoted") {
+      await client.query(
+        `UPDATE research.findings SET status = 'archived', current_score = $2, score_version = $3,
+           metrics = metrics || $4::jsonb, updated_at = now() WHERE id = $1`,
+        [existing.id, policy.decision.opportunityScore, policy.decision.ruleVersion, findingMetrics]
+      );
+    }
+    await client.query(
+      `UPDATE research.processing_runs SET status = 'succeeded', finished_at = now(),
+         output_sha256 = $2, metrics = metrics || $3::jsonb WHERE id = $1`,
+      [initial.runId, digest(JSON.stringify(policy.decision)),
+       { policy_only: true, policy_provider: policy.provider, policy_outcome: policy.decision.outcome,
+         opportunity_score: policy.decision.opportunityScore, promote_investigation: policy.decision.promoteInvestigation }]
+    );
+  });
+  await recordAction({ workspaceId, projectId, actorPrincipalId,
+    actionKey: "project_policy.reevaluate_artifact", resourceType: "processing_run", resourceId: initial.runId,
+    correlationId: event.correlation_id, status: "succeeded",
+    metadata: { artifact_id: artifactId, reevaluation_batch_id: event.payload.reevaluation_batch_id ?? null,
+      opportunity_score: policy.decision.opportunityScore, promoted: policy.decision.promoteInvestigation } });
+}
+
 async function handleArtifact(event: ResearchEvent): Promise<void> {
+  if (event.event_type === "research.policy.reevaluation.requested") {
+    await handlePolicyReevaluation(event);
+    return;
+  }
   const workspaceId = event.workspace_id;
   const projectId = event.project_id;
   const artifactId = event.payload.artifact_id;
@@ -105,11 +383,12 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
   const initial = await withWorkspace(workspaceId, async (client) => {
     const result = await client.query(
       `SELECT a.id, a.title, a.body_text, a.inline_payload, a.object_uri, a.content_sha256,
+              a.source_connection_id,
               a.artifact_type, a.source_metadata, a.attributed_to, sc.source_type_key
        FROM research.artifacts a
        JOIN research.source_connections sc ON sc.id = a.source_connection_id
        WHERE a.id = $1 AND a.project_id = $2`, [artifactId, projectId]);
-    const artifact = result.rows[0] as { id: string; title: string | null; body_text: string | null; inline_payload: unknown; object_uri: string | null; content_sha256: string; artifact_type: string; source_metadata: unknown; source_type_key: string; attributed_to: string | null } | undefined;
+    const artifact = result.rows[0] as { id: string; title: string | null; body_text: string | null; inline_payload: unknown; object_uri: string | null; content_sha256: string; source_connection_id: string; artifact_type: string; source_metadata: unknown; source_type_key: string; attributed_to: string | null } | undefined;
     if (!artifact) throw new Error("artifact unavailable in workspace");
     const actorPrincipalId = eventActor(event, artifact.attributed_to);
     const principalResult = await client.query(
@@ -139,17 +418,25 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
 
   const classifications = classifyFeedback(initial.content);
   const preliminaryConcepts = extractConcepts(`${initial.artifact.title ?? ""} ${initial.content}`, 50);
+  const convergence = await loadEvidenceConvergence(
+    workspaceId,
+    projectId,
+    preliminaryConcepts.slice(0, 10).map((concept) => concept.key)
+  );
+  const sourceConnectionIds = new Set(convergence.sourceConnectionIds);
+  sourceConnectionIds.add(initial.artifact.source_connection_id);
+  const projectPolicyRules = await loadProjectPolicyRules(workspaceId, projectId);
   const metadata = record(initial.artifact.source_metadata);
   const policyInput = {
     decisionPoint: "artifact-processing",
     sourceType: initial.artifact.source_type_key,
     artifactType: initial.artifact.artifact_type,
     contentLength: initial.content.length,
-    complaintCount: classifications.filter((value) => value === "complaint").length,
-    featureRequestCount: classifications.filter((value) => value === "feature-request").length,
-    strengthCount: classifications.filter((value) => value === "strength").length,
+    complaintCount: convergence.complaintCount + (classifications.includes("complaint") ? 1 : 0),
+    featureRequestCount: convergence.featureRequestCount + (classifications.includes("feature-request") ? 1 : 0),
+    strengthCount: convergence.strengthCount + (classifications.includes("strength") ? 1 : 0),
     conceptCount: preliminaryConcepts.length,
-    distinctSourceCount: 1,
+    distinctSourceCount: sourceConnectionIds.size,
     ratingCount: numeric(metadata.rating_count ?? metadata.ratingCount),
     rating: numeric(metadata.rating),
     price: numeric(metadata.price),
@@ -158,7 +445,7 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
     aiAvailable: config.OPENWEBUI_ENABLED && Boolean(initial.openWebUiUserId),
     embeddingAvailable: config.OLLAMA_EMBEDDING_ENABLED
   };
-  const policy = await evaluateResearchPolicy(policyInput);
+  const policy = await evaluateResearchPolicy(policyInput, projectPolicyRules);
   const fallbackSummary = deterministicSummary(initial.content, policy.decision.maxSummaryCharacters);
   const generatedSummaryResult = policy.decision.useAiSummary
     ? await generateForUser({
@@ -238,24 +525,28 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
          policy.decision.ruleVersion]);
     }
     if (policy.decision.promoteInvestigation) {
+      const primaryEntityId = entityIds[0] ?? null;
+      const primaryConcept = concepts[0]?.display ?? null;
       const existingFinding = await client.query(
         `SELECT f.id FROM research.findings f
-         JOIN research.finding_evidence fe ON fe.finding_id = f.id
-         JOIN research.evidence_items ei ON ei.id = fe.evidence_item_id
          WHERE f.project_id = $1 AND f.finding_type = 'opportunity-candidate'
-           AND ei.artifact_id = $2 LIMIT 1`, [projectId, artifactId]);
+           AND (($3::uuid IS NOT NULL AND f.metrics->>'entity_id' = $3::text)
+             OR ($3::uuid IS NULL AND f.metrics->>'artifact_id' = $2::text))
+         LIMIT 1`, [projectId, artifactId, primaryEntityId]);
       const priority = policy.decision.opportunityScore >= 85 ? "urgent"
         : policy.decision.opportunityScore >= 70 ? "high" : "medium";
       const findingId = (existingFinding.rows[0]?.id as string | undefined) ?? randomUUID();
+      const findingTitle = primaryConcept ? `${primaryConcept} opportunity` : initial.artifact.title ?? "Rule-promoted research opportunity";
+      const findingMetrics = { artifact_id: artifactId, entity_id: primaryEntityId,
+        source_type: initial.artifact.source_type_key,
+        policy_provider: policy.provider, reasons: policy.decision.reasons };
       if (existingFinding.rowCount === 1) {
         await client.query(
           `UPDATE research.findings SET title = $2, thesis = $3, priority = $4,
-             current_score = $5, score_version = $6, evidence_count = 1,
-             metrics = $7, last_seen_at = now(), updated_at = now() WHERE id = $1`,
-          [findingId, initial.artifact.title ?? "Rule-promoted research opportunity", summary,
-           priority, policy.decision.opportunityScore, policy.decision.ruleVersion,
-           { artifact_id: artifactId, source_type: initial.artifact.source_type_key,
-             policy_provider: policy.provider, reasons: policy.decision.reasons }]);
+             current_score = GREATEST(COALESCE(current_score, 0), $5), score_version = $6,
+             metrics = metrics || $7::jsonb, last_seen_at = now(), updated_at = now() WHERE id = $1`,
+          [findingId, findingTitle, summary, priority, policy.decision.opportunityScore,
+           policy.decision.ruleVersion, findingMetrics]);
       } else {
         await client.query(
           `INSERT INTO research.findings
@@ -263,15 +554,18 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
              priority, current_score, score_version, evidence_count, metrics)
            VALUES ($1,$2,$3,'opportunity-candidate',$4,$5,'candidate',$6,$7,$8,1,$9)`,
           [findingId, workspaceId, projectId,
-           initial.artifact.title ?? "Rule-promoted research opportunity", summary,
+           findingTitle, summary,
            priority, policy.decision.opportunityScore, policy.decision.ruleVersion,
-           { artifact_id: artifactId, source_type: initial.artifact.source_type_key,
-             policy_provider: policy.provider, reasons: policy.decision.reasons }]);
-        await client.query(
-          `INSERT INTO research.finding_evidence (finding_id, evidence_item_id, weight, rationale)
-           VALUES ($1,$2,1,$3) ON CONFLICT DO NOTHING`,
-          [findingId, evidenceId, policy.decision.reasons.join(", ")]);
+           findingMetrics]);
       }
+      await client.query(
+        `INSERT INTO research.finding_evidence (finding_id, evidence_item_id, weight, rationale)
+         VALUES ($1,$2,1,$3) ON CONFLICT DO NOTHING`,
+        [findingId, evidenceId, policy.decision.reasons.join(", ")]);
+      await client.query(
+        `UPDATE research.findings SET evidence_count = (
+           SELECT count(*)::int FROM research.finding_evidence WHERE finding_id = $1
+         ) WHERE id = $1`, [findingId]);
     }
     if (vector) {
       await client.query(

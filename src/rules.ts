@@ -24,6 +24,32 @@ export type ResearchPolicyInput = {
   embeddingAvailable?: boolean;
 };
 
+export type ProjectPolicyRule = {
+  ruleKey: string;
+  version: number;
+  decisionPoint: string;
+  minimumComplaints: number;
+  minimumFeatureRequests: number;
+  minimumStrengths: number;
+  minimumDistinctSources: number;
+  minimumRatingCount: number;
+  maximumRating: number | null;
+  minimumEngagementScore: number;
+  sourceTypes: string[];
+  baseScore: number;
+  complaintWeight: number;
+  featureRequestWeight: number;
+  sourceWeight: number;
+  strengthWeight: number;
+  maximumScoreContribution: number;
+  priority: number;
+  revisitHours: number;
+  minimumConfidence: number | null;
+  useAiSummary: boolean | null;
+  promoteImmediately: boolean;
+  reason: string;
+};
+
 export type ResearchPolicyDecision = {
   decisionPoint: string;
   outcome: string;
@@ -53,32 +79,58 @@ function number(value: unknown, fallback: number, minimum: number, maximum: numb
   return Number.isFinite(parsed) ? Math.max(minimum, Math.min(maximum, parsed)) : fallback;
 }
 
-function builtin(input: ResearchPolicyInput, reason: string): ResearchPolicyEvaluation {
+function ruleMatches(rule: ProjectPolicyRule, input: ResearchPolicyInput): boolean {
+  return rule.decisionPoint === input.decisionPoint
+    && (input.complaintCount ?? 0) >= rule.minimumComplaints
+    && (input.featureRequestCount ?? 0) >= rule.minimumFeatureRequests
+    && (input.strengthCount ?? 0) >= rule.minimumStrengths
+    && (input.distinctSourceCount ?? 0) >= rule.minimumDistinctSources
+    && (input.ratingCount ?? 0) >= rule.minimumRatingCount
+    && (rule.maximumRating === null || (input.rating ?? 0) <= rule.maximumRating)
+    && (input.engagementScore ?? 0) >= rule.minimumEngagementScore
+    && (rule.sourceTypes.length === 0 || rule.sourceTypes.includes(input.sourceType ?? ""));
+}
+
+function ruleContribution(rule: ProjectPolicyRule, input: ResearchPolicyInput): number {
+  const value = rule.baseScore
+    + (input.complaintCount ?? 0) * rule.complaintWeight
+    + (input.featureRequestCount ?? 0) * rule.featureRequestWeight
+    + (input.distinctSourceCount ?? 0) * rule.sourceWeight
+    + (input.strengthCount ?? 0) * rule.strengthWeight;
+  return Math.max(0, Math.min(rule.maximumScoreContribution, value));
+}
+
+function builtin(input: ResearchPolicyInput, reason: string, rules: ProjectPolicyRule[]): ResearchPolicyEvaluation {
   const complaints = input.complaintCount ?? 0;
   const requests = input.featureRequestCount ?? 0;
-  const sources = input.distinctSourceCount ?? 0;
-  const score = number((input.currentScore ?? 0) + complaints * 12 + requests * 15 + Math.min(20, sources * 4), 0, 0, 100);
+  const matchedRules = rules.filter((rule) => ruleMatches(rule, input));
+  const score = number((input.currentScore ?? 0) + matchedRules.reduce((total, rule) => total + ruleContribution(rule, input), 0), 0, 0, 100);
   const lowSignal = input.decisionPoint === "artifact-processing" && complaints === 0 && requests === 0 && (input.conceptCount ?? 0) < 3;
   const repeatedFailure = input.decisionPoint === "discovery-frontier" && (input.attempts ?? 0) >= 5;
   const deep = input.decisionPoint === "discovery-frontier" && (input.depth ?? 0) >= 3;
+  const forcePromotion = matchedRules.some((rule) => rule.promoteImmediately);
+  const aiOverride = [...matchedRules].reverse().find((rule) => rule.useAiSummary !== null)?.useAiSummary;
+  const confidenceOverride = matchedRules.reduce<number | null>((current, rule) => rule.minimumConfidence === null ? current : current === null ? rule.minimumConfidence : Math.min(current, rule.minimumConfidence), null);
+  const configuredPriority = matchedRules.reduce((current, rule) => Math.max(current, rule.priority), number(input.currentPriority, 100, 0, 1000));
+  const configuredRevisit = matchedRules.reduce((current, rule) => Math.min(current, rule.revisitHours), 168);
   return {
     provider: "builtin",
     decision: {
       decisionPoint: input.decisionPoint,
-      outcome: repeatedFailure ? "REVIEW" : score >= 60 ? "PROMOTE" : "PROCESS",
-      useAiSummary: Boolean(input.aiAvailable) && !lowSignal,
+      outcome: repeatedFailure ? "REVIEW" : score >= 60 || forcePromotion ? "PROMOTE" : "PROCESS",
+      useAiSummary: aiOverride ?? (Boolean(input.aiAvailable) && !lowSignal),
       createEmbedding: Boolean(input.embeddingAvailable) && !lowSignal,
       emitObservations: true,
       followLinks: !repeatedFailure && !deep,
-      promoteInvestigation: score >= 60,
+      promoteInvestigation: score >= 60 || forcePromotion,
       maxConcepts: lowSignal ? 8 : 15,
       maxSummaryCharacters: 700,
-      priority: repeatedFailure ? 25 : score >= 60 ? 225 : number(input.currentPriority, 100, 0, 1000),
-      revisitHours: repeatedFailure ? 168 : score >= 60 ? 6 : lowSignal ? 336 : 168,
+      priority: repeatedFailure ? 25 : score >= 60 || forcePromotion ? Math.max(225, configuredPriority) : configuredPriority,
+      revisitHours: repeatedFailure ? 168 : score >= 60 || forcePromotion ? Math.min(6, configuredRevisit) : lowSignal ? Math.max(336, configuredRevisit) : configuredRevisit,
       opportunityScore: score,
-      minimumConfidence: 0.55,
-      ruleVersion: "builtin-research-policy-1.0",
-      reasons: [reason]
+      minimumConfidence: confidenceOverride ?? 0.55,
+      ruleVersion: `builtin-project-policy-${Math.max(0, ...matchedRules.map((rule) => rule.version))}`,
+      reasons: [reason, ...matchedRules.map((rule) => rule.reason)]
     }
   };
 }
@@ -120,8 +172,8 @@ function normalize(raw: Record<string, unknown>, input: ResearchPolicyInput): Re
   };
 }
 
-export async function evaluateResearchPolicy(input: ResearchPolicyInput): Promise<ResearchPolicyEvaluation> {
-  if (!config.RESEARCH_RULES_ENABLED) return builtin(input, "rules-disabled");
+export async function evaluateResearchPolicy(input: ResearchPolicyInput, rules: ProjectPolicyRule[] = []): Promise<ResearchPolicyEvaluation> {
+  if (!config.RESEARCH_RULES_ENABLED) return builtin(input, "rules-disabled", rules);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), config.RESEARCH_RULES_TIMEOUT_MS);
   try {
@@ -133,6 +185,7 @@ export async function evaluateResearchPolicy(input: ResearchPolicyInput): Promis
         lookup: config.RESEARCH_RULES_SESSION,
         commands: [
           { insert: { object: { "com.dotcomrow.rules.research.ResearchPolicyRequest": input }, "out-identifier": "request" } },
+          ...rules.map((rule, index) => ({ insert: { object: { "com.dotcomrow.rules.research.ProjectPolicyRule": rule }, "out-identifier": `policy-rule-${index}` } })),
           { "fire-all-rules": {} },
           { "get-objects": { "out-identifier": "decisions", "object-filter": "com.dotcomrow.rules.research.ResearchPolicyDecision" } }
         ]
@@ -146,7 +199,7 @@ export async function evaluateResearchPolicy(input: ResearchPolicyInput): Promis
   } catch (error) {
     const message = error instanceof Error ? error.message : "KIE research policy request failed";
     console.warn("[research-policy] using built-in fallback", message);
-    return { ...builtin(input, "rules-fallback"), error: message };
+    return { ...builtin(input, "rules-fallback", rules), error: message };
   } finally {
     clearTimeout(timeout);
   }
