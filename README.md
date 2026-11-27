@@ -21,6 +21,14 @@ the evidence citation payload used by the research MFE. Yugabyte remains the
 processing ledger and durable research/evidence store, but it is not the GUI's
 question-and-answer history source.
 
+Any collection task can optionally define an OpenWebUI extraction prompt and
+request text or schema-checked JSON output. Raw artifacts remain immutable; the
+extracted output becomes the analysis input and the task extraction chat ID is
+stored with the analysis provenance. Video tasks may also use user-scoped
+OpenWebUI speech-to-text for direct public audio or video file URLs. Media
+downloads are DNS-pinned, reject private addresses and redirects to them, and
+are bounded by time and byte limits before upload to OpenWebUI.
+
 AI calls are optional. Deterministic summaries, classifications, concepts, and
 answers keep the pipeline usable when Ollama or a requested model is not ready.
 

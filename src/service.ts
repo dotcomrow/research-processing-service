@@ -7,8 +7,9 @@ import { processResearchMessage, withPeriodicHeartbeat } from "./consumer.js";
 import { pool, withWorkspace } from "./db.js";
 import { consumer, producer, publishEvent, type ResearchEvent } from "./kafka.js";
 import { embed } from "./ollama.js";
-import { generateForUser } from "./openwebui.js";
+import { generateForUser, transcribeForUser } from "./openwebui.js";
 import { evaluateResearchPolicy, type ProjectPolicyRule } from "./rules.js";
+import { parseGeneratedJson, validateGeneratedJson } from "./extraction.js";
 
 let kafkaReady = false;
 let kafkaFatal = false;
@@ -384,11 +385,15 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
     const result = await client.query(
       `SELECT a.id, a.title, a.body_text, a.inline_payload, a.object_uri, a.content_sha256,
               a.source_connection_id,
-              a.artifact_type, a.source_metadata, a.attributed_to, sc.source_type_key
+              a.artifact_type, a.source_metadata, a.attributed_to, sc.source_type_key,
+              coalesce(sq.query_definition, '{}'::jsonb) AS query_definition
        FROM research.artifacts a
        JOIN research.source_connections sc ON sc.id = a.source_connection_id
+       LEFT JOIN research.collection_runs cr ON cr.id = a.collection_run_id
+       LEFT JOIN research.collection_specs cs ON cs.id = cr.collection_spec_id
+       LEFT JOIN research.search_queries sq ON sq.id = cs.search_query_id
        WHERE a.id = $1 AND a.project_id = $2`, [artifactId, projectId]);
-    const artifact = result.rows[0] as { id: string; title: string | null; body_text: string | null; inline_payload: unknown; object_uri: string | null; content_sha256: string; source_connection_id: string; artifact_type: string; source_metadata: unknown; source_type_key: string; attributed_to: string | null } | undefined;
+    const artifact = result.rows[0] as { id: string; title: string | null; body_text: string | null; inline_payload: unknown; object_uri: string | null; content_sha256: string; source_connection_id: string; artifact_type: string; source_metadata: unknown; source_type_key: string; attributed_to: string | null; query_definition: unknown } | undefined;
     if (!artifact) throw new Error("artifact unavailable in workspace");
     const actorPrincipalId = eventActor(event, artifact.attributed_to);
     const principalResult = await client.query(
@@ -416,8 +421,68 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
     actionKey: "artifact.process", resourceType: "processing_run", resourceId: initial.runId,
     correlationId: event.correlation_id, status: "running", metadata: { artifact_id: artifactId } });
 
-  const classifications = classifyFeedback(initial.content);
-  const preliminaryConcepts = extractConcepts(`${initial.artifact.title ?? ""} ${initial.content}`, 50);
+  let sourceContent = initial.content;
+  let transcription: { provider: string; text_length: number } | null = null;
+  const sourceMetadata = record(initial.artifact.source_metadata);
+  const queryDefinition = record(initial.artifact.query_definition);
+  if (initial.artifact.source_type_key === "public-video" && sourceMetadata.transcript_pending === true) {
+    const payload = record(initial.artifact.inline_payload);
+    const mediaUrl = typeof payload.video_url === "string" ? payload.video_url : "";
+    if (!mediaUrl) throw new Error("video artifact is missing its media URL");
+    const transcribed = await transcribeForUser({
+      openWebUiUserId: initial.openWebUiUserId,
+      mediaUrl,
+      language: typeof payload.language === "string" ? payload.language : null
+    });
+    if (!transcribed) throw new Error("OpenWebUI could not transcribe this media; verify the user has speech-to-text permission and the URL is a direct audio or video file");
+    sourceContent = transcribed.text;
+    transcription = { provider: "openwebui", text_length: sourceContent.length };
+  }
+
+  const extractionConfig = record(queryDefinition.ai_extraction);
+  const extractionEnabled = extractionConfig.enabled === true;
+  let analysisContent = sourceContent;
+  let customExtraction: Record<string, unknown> | null = null;
+  let extractionChatId: string | null = null;
+  if (extractionEnabled) {
+    const extractionPrompt = typeof extractionConfig.prompt === "string" ? extractionConfig.prompt.trim() : "";
+    if (!extractionPrompt) throw new Error("AI extraction is enabled but its prompt is empty");
+    const outputFormat = extractionConfig.output_format === "json" ? "json" : "text";
+    const schema = record(extractionConfig.json_schema);
+    const formatInstruction = outputFormat === "json"
+      ? `Return only valid JSON without Markdown fences.${Object.keys(schema).length > 0 ? ` The JSON must follow this schema: ${JSON.stringify(schema)}` : ""}`
+      : "Return only the extracted text requested by the user.";
+    const generated = await generateForUser({
+      openWebUiUserId: initial.openWebUiUserId,
+      title: `Task extraction: ${initial.artifact.title ?? artifactId}`,
+      prompt: `${extractionPrompt}\n\n${formatInstruction}\n\nSOURCE CONTENT:\n${sourceContent.slice(0, 100000)}`,
+      chatUserMessage: extractionPrompt,
+      metadata: { workspace_id: workspaceId, project_id: projectId, artifact_id: artifactId, actor_principal_id: initial.actorPrincipalId, pipeline: "task-ai-extraction", output_format: outputFormat },
+      tags: ["suncoast-research", "suncoast-research-extraction"],
+      failureScope: "task-ai-extraction",
+      timeoutMs: config.OLLAMA_TIMEOUT_MS,
+      failureCooldownMs: config.OPENWEBUI_FAILURE_COOLDOWN_MS
+    });
+    if (generated) {
+      extractionChatId = generated.chatId;
+      if (outputFormat === "json") {
+        try {
+          const parsed = parseGeneratedJson(generated.text);
+          validateGeneratedJson(parsed, schema);
+          analysisContent = JSON.stringify(parsed);
+          customExtraction = { status: "succeeded", output_format: outputFormat, output: parsed, chat_id: generated.chatId };
+        } catch (error) {
+          customExtraction = { status: "invalid-json", output_format: outputFormat, error: error instanceof Error ? error.message : "invalid JSON", raw_output: generated.text, chat_id: generated.chatId };
+        }
+      } else {
+        analysisContent = generated.text;
+        customExtraction = { status: "succeeded", output_format: outputFormat, output: generated.text, chat_id: generated.chatId };
+      }
+    } else customExtraction = { status: "unavailable", output_format: outputFormat };
+  }
+
+  const classifications = classifyFeedback(analysisContent);
+  const preliminaryConcepts = extractConcepts(`${initial.artifact.title ?? ""} ${analysisContent}`, 50);
   const convergence = await loadEvidenceConvergence(
     workspaceId,
     projectId,
@@ -431,7 +496,7 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
     decisionPoint: "artifact-processing",
     sourceType: initial.artifact.source_type_key,
     artifactType: initial.artifact.artifact_type,
-    contentLength: initial.content.length,
+    contentLength: analysisContent.length,
     complaintCount: convergence.complaintCount + (classifications.includes("complaint") ? 1 : 0),
     featureRequestCount: convergence.featureRequestCount + (classifications.includes("feature-request") ? 1 : 0),
     strengthCount: convergence.strengthCount + (classifications.includes("strength") ? 1 : 0),
@@ -446,12 +511,12 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
     embeddingAvailable: config.OLLAMA_EMBEDDING_ENABLED
   };
   const policy = await evaluateResearchPolicy(policyInput, projectPolicyRules);
-  const fallbackSummary = deterministicSummary(initial.content, policy.decision.maxSummaryCharacters);
+  const fallbackSummary = deterministicSummary(analysisContent, policy.decision.maxSummaryCharacters);
   const generatedSummaryResult = policy.decision.useAiSummary
     ? await generateForUser({
       openWebUiUserId: initial.openWebUiUserId,
       title: `Research summary: ${initial.artifact.title ?? artifactId}`,
-      prompt: `Summarize this source as factual research evidence. Do not invent claims. Keep important complaints, requests, strengths, and numbers.\n\n${initial.content.slice(0, 24000)}`,
+      prompt: `Summarize this source as factual research evidence. Do not invent claims. Keep important complaints, requests, strengths, and numbers.\n\n${analysisContent.slice(0, 24000)}`,
       metadata: { workspace_id: workspaceId, project_id: projectId, artifact_id: artifactId, actor_principal_id: initial.actorPrincipalId },
       failureScope: "artifact-summary",
       timeoutMs: config.OPENWEBUI_ARTIFACT_TIMEOUT_MS,
@@ -581,13 +646,16 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
          summary_text, result, confidence, model_ref, content_sha256, openwebui_chat_id)
        VALUES ($1, $2, $3, $4, 'research-analysis', '1.0.0', $5, $6, $7, $8, $9, $10)`,
       [workspaceId, projectId, artifactId, initial.runId, summary,
-       { concepts, classifications: emittedClassifications, policy: policy.decision, policy_provider: policy.provider },
-       evidenceConfidence, generatedSummary ? config.OLLAMA_MODEL : "deterministic", digest(summary), generatedSummaryResult?.chatId ?? null]);
+       { concepts, classifications: emittedClassifications, policy: policy.decision, policy_provider: policy.provider,
+         transcription, custom_extraction: customExtraction },
+       evidenceConfidence, generatedSummary || customExtraction?.status === "succeeded" ? config.OLLAMA_MODEL : "deterministic", digest(summary), generatedSummaryResult?.chatId ?? extractionChatId]);
     for (const entityId of entityIds) await updateConceptMetric(client, workspaceId, projectId, entityId);
     await client.query(
       `UPDATE research.processing_runs SET status = 'succeeded', finished_at = now(), output_sha256 = $2,
        metrics = $3 WHERE id = $1`, [initial.runId, digest(JSON.stringify({ summary, concepts, classifications: emittedClassifications, policy: policy.decision })),
        { concept_count: concepts.length, classifications: emittedClassifications, embedding_dimensions: vector?.length ?? 0,
+         transcription_provider: transcription?.provider ?? null, ai_extraction_status: customExtraction?.status ?? null,
+         ai_extraction_chat_id: extractionChatId,
          policy_provider: policy.provider, policy_outcome: policy.decision.outcome,
          opportunity_score: policy.decision.opportunityScore, promote_investigation: policy.decision.promoteInvestigation }]);
   });

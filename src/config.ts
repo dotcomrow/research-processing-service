@@ -23,6 +23,8 @@ const schema = z.object({
   OPENWEBUI_BASE_URL: z.string().url().default("http://open-webui.ollama.svc.cluster.local:80"),
   OPENWEBUI_AUTH_BRIDGE_URL: z.string().url().default("http://openwebui-auth-bridge.ollama.svc.cluster.local:8080"),
   OPENWEBUI_ARTIFACT_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  OPENWEBUI_TRANSCRIPTION_TIMEOUT_MS: z.coerce.number().int().positive().default(600_000),
+  OPENWEBUI_TRANSCRIPTION_MAX_BYTES: z.coerce.number().int().positive().default(104_857_600),
   OPENWEBUI_FAILURE_COOLDOWN_MS: z.coerce.number().int().positive().default(300_000),
   RESEARCH_RULES_ENABLED: booleanValue,
   RESEARCH_RULES_BASE_URL: z.string().url().default("http://kie-server-auth-proxy.drools.svc.cluster.local:8080/kie-server/services/rest/server"),

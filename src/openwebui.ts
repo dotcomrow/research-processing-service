@@ -1,4 +1,7 @@
 import { randomUUID } from "node:crypto";
+import { lookup } from "node:dns/promises";
+import { isIP, type LookupFunction } from "node:net";
+import { Agent, fetch as undiciFetch } from "undici";
 import { FailureCircuit } from "./circuit.js";
 import { config } from "./config.js";
 
@@ -9,6 +12,59 @@ function record(value: unknown): JsonRecord {
 }
 
 const generationCircuit = new FailureCircuit();
+const transcriptionCircuit = new FailureCircuit();
+
+function privateAddress(address: string): boolean {
+  if (isIP(address) === 4) {
+    const [a, b] = address.split(".").map(Number);
+    return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254)
+      || (a === 172 && b !== undefined && b >= 16 && b <= 31) || (a === 192 && b === 168)
+      || (a === 100 && b !== undefined && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19));
+  }
+  const normalized = address.toLowerCase();
+  return normalized === "::1" || normalized === "::" || normalized.startsWith("fc") || normalized.startsWith("fd")
+    || normalized.startsWith("fe8") || normalized.startsWith("fe9") || normalized.startsWith("fea")
+    || normalized.startsWith("feb") || normalized.startsWith("ff") || normalized.startsWith("::ffff:");
+}
+
+async function publicMedia(value: string, timeoutMs: number, maxBytes: number, redirects = 0): Promise<{ bytes: ArrayBuffer; mediaType: string; url: URL }> {
+  if (redirects > 3) throw new Error("media redirected too many times");
+  const url = new URL(value);
+  if (!(url.protocol === "http:" || url.protocol === "https:") || url.username || url.password) throw new Error("media URL must be public HTTP or HTTPS without credentials");
+  const addresses = await lookup(url.hostname, { all: true, verbatim: true });
+  if (addresses.length === 0 || addresses.some(({ address }) => privateAddress(address))) throw new Error("private, loopback, and link-local media addresses are not allowed");
+  const selected = addresses[0]!;
+  const pinnedLookup: LookupFunction = (_hostname, options, callback) => options.all
+    ? callback(null, [{ address: selected.address, family: selected.family === 6 ? 6 : 4 }])
+    : callback(null, selected.address, selected.family === 6 ? 6 : 4);
+  const dispatcher = new Agent({ connect: { lookup: pinnedLookup } });
+  try {
+    const response = await undiciFetch(url, { dispatcher, redirect: "manual", signal: AbortSignal.timeout(timeoutMs) });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get("location");
+      if (!location) throw new Error("media redirect omitted location");
+      return publicMedia(new URL(location, url).toString(), timeoutMs, maxBytes, redirects + 1);
+    }
+    if (!response.ok) throw new Error(`media download returned HTTP ${response.status}`);
+    const declared = Number(response.headers.get("content-length"));
+    if (Number.isFinite(declared) && declared > maxBytes) throw new Error(`media exceeds ${maxBytes} bytes`);
+    if (!response.body) return { bytes: new ArrayBuffer(0), mediaType: "application/octet-stream", url };
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    while (true) {
+      const { done, value: chunk } = await reader.read();
+      if (done) break;
+      total += chunk.byteLength;
+      if (total > maxBytes) { await reader.cancel(); throw new Error(`media exceeds ${maxBytes} bytes`); }
+      chunks.push(chunk);
+    }
+    const combined = Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), total);
+    return { bytes: combined.buffer.slice(combined.byteOffset, combined.byteOffset + combined.byteLength), mediaType: response.headers.get("content-type")?.split(";", 1)[0] || "application/octet-stream", url };
+  } finally {
+    await dispatcher.close();
+  }
+}
 
 async function jsonRequest(url: string, init: RequestInit, timeoutMs = config.OLLAMA_TIMEOUT_MS): Promise<unknown> {
   const response = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
@@ -133,6 +189,46 @@ export async function generateForUser(input: {
       input.failureCooldownMs ?? config.OPENWEBUI_FAILURE_COOLDOWN_MS
     );
     console.warn("[research-processing-service] user-scoped OpenWebUI generation unavailable", error instanceof Error ? error.message : error);
+    return null;
+  }
+}
+
+export async function transcribeForUser(input: {
+  openWebUiUserId: string | null;
+  mediaUrl: string;
+  language?: string | null;
+  timeoutMs?: number;
+  maxBytes?: number;
+}): Promise<{ text: string } | null> {
+  if (!config.OPENWEBUI_ENABLED || !input.openWebUiUserId) return null;
+  const scope = "media-transcription";
+  if (transcriptionCircuit.isOpen(scope)) return null;
+  const timeoutMs = input.timeoutMs ?? config.OPENWEBUI_TRANSCRIPTION_TIMEOUT_MS;
+  const maxBytes = input.maxBytes ?? config.OPENWEBUI_TRANSCRIPTION_MAX_BYTES;
+  try {
+    const media = await publicMedia(input.mediaUrl, timeoutMs, maxBytes);
+    const bytes = media.bytes;
+    const mediaType = media.mediaType;
+    if (!(mediaType.startsWith("audio/") || mediaType.startsWith("video/"))) throw new Error(`media URL returned unsupported content type ${mediaType}`);
+    const fileName = decodeURIComponent(media.url.pathname.split("/").pop() || "recording");
+    const form = new FormData();
+    form.set("file", new Blob([bytes], { type: mediaType }), fileName);
+    if (input.language?.trim()) form.set("language", input.language.trim());
+    const token = await userToken(input.openWebUiUserId, timeoutMs);
+    const response = await fetch(`${config.OPENWEBUI_BASE_URL.replace(/\/$/, "")}/api/v1/audio/transcriptions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      body: form,
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    if (!response.ok) throw new Error(`OpenWebUI transcription returned HTTP ${response.status}: ${(await response.text()).slice(0, 500)}`);
+    const result = record(await response.json());
+    if (typeof result.text !== "string" || !result.text.trim()) throw new Error("OpenWebUI transcription returned no text");
+    transcriptionCircuit.recordSuccess(scope);
+    return { text: result.text.trim() };
+  } catch (error) {
+    transcriptionCircuit.recordFailure(scope, config.OPENWEBUI_FAILURE_COOLDOWN_MS);
+    console.warn("[research-processing-service] user-scoped OpenWebUI transcription unavailable", error instanceof Error ? error.message : error);
     return null;
   }
 }
