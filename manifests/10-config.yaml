@@ -15,9 +15,10 @@ data:
   OLLAMA_EMBEDDING_MODEL: "nomic-embed-text"
   OLLAMA_TIMEOUT_MS: "120000"
   OPENWEBUI_ENABLED: "true"
-  # Artifact ingestion must fall back quickly when a user-scoped model is slow
-  # or unavailable; question answering retains the longer OLLAMA_TIMEOUT_MS.
-  OPENWEBUI_ARTIFACT_TIMEOUT_MS: "10000"
+  # The 14B research model routinely needs more than ten seconds to generate a
+  # grounded summary. Match the standard generation timeout so successful
+  # completions are persisted instead of silently falling back every cycle.
+  OPENWEBUI_ARTIFACT_TIMEOUT_MS: "120000"
   OPENWEBUI_TRANSCRIPTION_TIMEOUT_MS: "600000"
   OPENWEBUI_TRANSCRIPTION_MAX_BYTES: "104857600"
   OPENWEBUI_FAILURE_COOLDOWN_MS: "300000"
