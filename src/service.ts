@@ -7,7 +7,8 @@ import { processResearchMessage, withPeriodicHeartbeat } from "./consumer.js";
 import { pool, withWorkspace } from "./db.js";
 import { consumer, producer, publishEvent, type ResearchEvent } from "./kafka.js";
 import { embed } from "./ollama.js";
-import { generateForUser, transcribeForUser } from "./openwebui.js";
+import { generateForUser, purgeOpenWebUiWorkspace, transcribeForUser } from "./openwebui.js";
+import { startPreviewCleanupServer } from "./preview-cleanup-server.js";
 import { evaluateResearchPolicy, type ProjectPolicyRule } from "./rules.js";
 import { parseGeneratedJson, validateGeneratedJson } from "./extraction.js";
 
@@ -854,6 +855,18 @@ const healthServer = createServer(async (req, res) => {
   res.writeHead(404).end();
 }).listen(config.PORT);
 
+const cleanupServer = startPreviewCleanupServer(async (workspaceId, principal) => {
+  const { rows } = await withWorkspace(workspaceId, (client) => client.query<{ openwebui_user_id: string }>(
+    `SELECT openwebui_user_id FROM research.principals
+     WHERE principal_id = $2 AND openwebui_user_id IS NOT NULL
+     UNION
+     SELECT openwebui_user_id FROM research.research_questions
+     WHERE workspace_id = $1 AND asked_by = $2 AND openwebui_user_id IS NOT NULL`,
+    [workspaceId, principal],
+  ));
+  await purgeOpenWebUiWorkspace(workspaceId, rows.map((row) => row.openwebui_user_id));
+});
+
 async function main(): Promise<void> {
   await producer.connect();
   await consumer.connect();
@@ -882,6 +895,7 @@ async function main(): Promise<void> {
 void main().catch((error) => { console.error("[research-processing-service] fatal", error); process.exitCode = 1; });
 
 async function shutdown(): Promise<void> {
+  cleanupServer.close();
   healthServer.close();
   await Promise.allSettled([consumer.disconnect(), producer.disconnect(), pool.end()]);
 }

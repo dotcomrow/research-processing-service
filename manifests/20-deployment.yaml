@@ -32,7 +32,7 @@ spec:
         - name: service
           image: ghcr.io/dotcomrow/research-processing-service:latest
           imagePullPolicy: Always
-          ports: [{ name: health, containerPort: 8080 }]
+          ports: [{ name: health, containerPort: 8080 }, { name: preview-cleanup, containerPort: 8081 }]
           envFrom:
             - configMapRef: { name: research-processing-service }
           env:
