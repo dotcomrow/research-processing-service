@@ -1,0 +1,50 @@
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata:
+  name: research-processing-cleanup
+  namespace: research
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: research-processing-service }
+  port: preview-cleanup
+  proxyProtocol: HTTP/1
+  accessPolicy: deny
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: MeshTLSAuthentication
+metadata:
+  name: research-processing-cleanup-caller
+  namespace: research
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  identities:
+    - research-api.research.serviceaccount.identity.linkerd.cluster.local
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: AuthorizationPolicy
+metadata:
+  name: research-processing-cleanup
+  namespace: research
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  targetRef:
+    group: policy.linkerd.io
+    kind: Server
+    name: research-processing-cleanup
+  requiredAuthenticationRefs:
+    - group: policy.linkerd.io
+      kind: MeshTLSAuthentication
+      name: research-processing-cleanup-caller
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: research-processing-cleanup
+  namespace: research
+spec:
+  selector: { app.kubernetes.io/name: research-processing-service }
+  ports: [{ name: http, port: 8081, targetPort: preview-cleanup }]

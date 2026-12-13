@@ -4,6 +4,8 @@ import { isIP, type LookupFunction } from "node:net";
 import { Agent, fetch as undiciFetch } from "undici";
 import { FailureCircuit } from "./circuit.js";
 import { config } from "./config.js";
+import { withWorkspace } from "./db.js";
+import { purgeWorkspaceChats } from "./openwebui-cleanup.js";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -172,7 +174,7 @@ export async function generateForUser(input: {
     }, timeoutMs);
     const text = completionText(completion);
     if (!text) throw new Error("OpenWebUI completion returned no answer text");
-    const chatId = await persistChat(token, {
+    const chat = {
       title: input.title,
       prompt: input.prompt,
       chatUserMessage: input.chatUserMessage,
@@ -180,7 +182,13 @@ export async function generateForUser(input: {
       metadata: input.metadata,
       tags: input.tags,
       timeoutMs
-    });
+    };
+    const workspaceId = input.metadata.workspace_id;
+    const chatId = typeof workspaceId === "string" ? await withWorkspace(workspaceId, async (client) => {
+      await client.query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", ["billing-preview-" + workspaceId]);
+      const { rowCount } = await client.query("SELECT 1 FROM research.workspaces WHERE id = $1 AND status = 'active'", [workspaceId]);
+      return rowCount === 1 ? persistChat(token, chat) : null;
+    }) : await persistChat(token, chat);
     generationCircuit.recordSuccess(failureScope);
     return { text, chatId };
   } catch (error) {
@@ -230,5 +238,16 @@ export async function transcribeForUser(input: {
     transcriptionCircuit.recordFailure(scope, config.OPENWEBUI_FAILURE_COOLDOWN_MS);
     console.warn("[research-processing-service] user-scoped OpenWebUI transcription unavailable", error instanceof Error ? error.message : error);
     return null;
+  }
+}
+
+export async function purgeOpenWebUiWorkspace(workspaceId: string, userIds: string[]): Promise<void> {
+  const signal = AbortSignal.timeout(45_000);
+  for (const userId of userIds) {
+    signal.throwIfAborted();
+    const token = await userToken(userId, 5_000);
+    await purgeWorkspaceChats({
+      baseUrl: config.OPENWEBUI_BASE_URL, workspaceId, userId, token, signal,
+    });
   }
 }
