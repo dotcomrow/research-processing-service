@@ -22,6 +22,7 @@ const schema = z.object({
   OPENWEBUI_ENABLED: booleanValue,
   OPENWEBUI_BASE_URL: z.string().url().default("http://open-webui.ollama.svc.cluster.local:80"),
   OPENWEBUI_AUTH_BRIDGE_URL: z.string().url().default("http://openwebui-auth-bridge.ollama.svc.cluster.local:8080"),
+  OPENWEBUI_CLEANUP_URL: z.string().url().default("http://openwebui-auth-bridge.ollama.svc.cluster.local:8081"),
   OPENWEBUI_ARTIFACT_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
   OPENWEBUI_TRANSCRIPTION_TIMEOUT_MS: z.coerce.number().int().positive().default(600_000),
   OPENWEBUI_TRANSCRIPTION_MAX_BYTES: z.coerce.number().int().positive().default(104_857_600),
