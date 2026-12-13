@@ -24,6 +24,7 @@ data:
   OPENWEBUI_FAILURE_COOLDOWN_MS: "300000"
   OPENWEBUI_BASE_URL: "http://open-webui.ollama.svc.cluster.local:80"
   OPENWEBUI_AUTH_BRIDGE_URL: "http://openwebui-auth-bridge.ollama.svc.cluster.local:8080"
+  OPENWEBUI_CLEANUP_URL: "http://openwebui-auth-bridge.ollama.svc.cluster.local:8081"
   # research-policy is published and STARTED on both KIE servers.
   RESEARCH_RULES_ENABLED: "true"
   RESEARCH_RULES_BASE_URL: "http://kie-server-auth-proxy.drools.svc.cluster.local:8080/kie-server/services/rest/server"

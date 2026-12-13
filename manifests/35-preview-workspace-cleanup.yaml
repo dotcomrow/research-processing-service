@@ -48,3 +48,22 @@ metadata:
 spec:
   selector: { app.kubernetes.io/name: research-processing-service }
   ports: [{ name: http, port: 8081, targetPort: preview-cleanup }]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: research-processing-openwebui-cleanup
+  namespace: research
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: research-processing-service }
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ollama }
+          podSelector:
+            matchLabels: { app: openwebui-auth-bridge }
+      ports:
+        - { protocol: TCP, port: 8081 }
+        - { protocol: TCP, port: 4143 }

@@ -245,9 +245,8 @@ export async function purgeOpenWebUiWorkspace(workspaceId: string, userIds: stri
   const signal = AbortSignal.timeout(45_000);
   for (const userId of userIds) {
     signal.throwIfAborted();
-    const token = await userToken(userId, 5_000);
     await purgeWorkspaceChats({
-      baseUrl: config.OPENWEBUI_BASE_URL, workspaceId, userId, token, signal,
+      baseUrl: config.OPENWEBUI_CLEANUP_URL, workspaceId, userId, signal,
     });
   }
 }
