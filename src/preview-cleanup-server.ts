@@ -12,16 +12,17 @@ export function startPreviewCleanupServer(purge: (workspaceId: string, principal
     if (req.method !== "POST" || !match) return void res.writeHead(404).end();
     const id = z.uuid().safeParse(match[1]);
     if (!id.success) return void res.writeHead(400).end();
-    let raw = "";
-    for await (const part of req.setEncoding("utf8")) {
-      raw += part;
-      if (raw.length > 2048) return void res.writeHead(413).end();
-    }
     let command;
     try {
+      let raw = "";
+      for await (const part of req.setEncoding("utf8")) {
+        raw += part;
+        if (raw.length > 2048) return void res.writeHead(413).end();
+      }
       command = payload.parse(JSON.parse(raw));
     } catch {
-      return void res.writeHead(400).end();
+      if (!res.destroyed) res.writeHead(400).end();
+      return;
     }
 
     try {
