@@ -9,13 +9,13 @@ import { consumer, producer, publishEvent, type ResearchEvent } from "./kafka.js
 import { embed } from "./ollama.js";
 import { generateForUser, purgeOpenWebUiWorkspace, transcribeForUser } from "./openwebui.js";
 import { startPreviewCleanupServer } from "./preview-cleanup-server.js";
-import { startSignalPreviewAnswerWorker } from "./signal-preview-answer.js";
+import { startSignalAnswerWorker } from "./signal-answer.js";
 import { evaluateResearchPolicy, type ProjectPolicyRule } from "./rules.js";
 import { parseGeneratedJson, validateGeneratedJson } from "./extraction.js";
 
 let kafkaReady = false;
 let kafkaFatal = false;
-let closeSignalPreviewWorker: (() => Promise<void>) | undefined;
+const closeSignalAnswerWorkers: Array<() => Promise<void>> = [];
 
 function digest(value: string): string {
   return createHash("sha256").update(value).digest("hex");
@@ -894,17 +894,19 @@ async function main(): Promise<void> {
     );
   }});
 }
-if (process.env.SIGNAL_PREVIEW_ANSWER_ENABLED === "true") {
-  void startSignalPreviewAnswerWorker().then((close) => { closeSignalPreviewWorker = close; }).catch(() => {
-    console.error("[research-processing-service] Signal preview answer worker startup failed");
-  });
+if (process.env.SIGNAL_ANSWER_ENABLED === "true") {
+  for (const channel of ["preview", "production"] as const) {
+    void startSignalAnswerWorker(channel).then((close) => { closeSignalAnswerWorkers.push(close); }).catch(() => {
+      console.error("[research-processing-service] Signal answer worker startup failed", channel);
+    });
+  }
 }
 void main().catch((error) => { console.error("[research-processing-service] fatal", error); process.exitCode = 1; });
 
 async function shutdown(): Promise<void> {
   cleanupServer.close();
   healthServer.close();
-  await Promise.allSettled([consumer.disconnect(), producer.disconnect(), closeSignalPreviewWorker?.(), pool.end()]);
+  await Promise.allSettled([consumer.disconnect(), producer.disconnect(), ...closeSignalAnswerWorkers.map((close) => close()), pool.end()]);
 }
 process.on("SIGTERM", () => void shutdown());
 process.on("SIGINT", () => void shutdown());
