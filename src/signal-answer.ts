@@ -64,11 +64,10 @@ async function lockWorkspaceAccess(client: PoolClient, scope: SignalChannel, wor
   await client.query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", [key]);
   const result = await client.query(
     `SELECT 1 FROM research.workspaces w
-     JOIN research.workspace_principals wp ON wp.workspace_id = w.id
      WHERE w.id = $1 AND w.status = 'active'
-       AND wp.subject_type = 'user' AND wp.subject_id = $4 AND wp.status = 'active'
+       AND research.is_active_workspace_user(w.id, $4, $5::boolean)
        AND CASE WHEN $5::boolean THEN
-         w.workspace_key = $2 AND w.metadata->>'billing_preview_binding' = $3 AND wp.workspace_role = 'owner'
+         w.workspace_key = $2 AND w.metadata->>'billing_preview_binding' = $3
        ELSE w.workspace_key <> $2 AND NOT (w.metadata ? 'billing_preview_binding') END`,
     [workspaceId, key, binding, principal, scope.channel === "preview"],
   );
