@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { previewResultPipeline } from "../src/result-pipeline.js";
+import { previewNotification, previewResultPipeline } from "../src/result-pipeline.js";
 
 const sample = {
   pipeline: {
@@ -59,4 +59,22 @@ test("rejects extra sample outputs and blocks inherited properties as inputs", (
   assert.ok(title?.reference);
   title.reference.path = ["constructor"];
   assert.throws(() => previewResultPipeline(invalid), /result.constructor/);
+});
+
+test("the live pilot permits mappings followed by one notification", () => {
+  const pipeline = {
+    ...sample.pipeline,
+    steps: [
+      sample.pipeline.steps[0],
+      { id: "notify", action: "notify", inputs: {
+        subject: { reference: { from: "format", path: ["title"] } },
+        body: { literal: "Research result matched." }
+      } }
+    ]
+  };
+  assert.deepEqual(previewNotification(pipeline, sample.result).message, {
+    subject: sample.result.title, body: "Research result matched."
+  });
+  assert.equal(previewNotification(pipeline, { ...sample.result, confidence: 0.7 }).message, null);
+  assert.throws(() => previewNotification(sample.pipeline, sample.result), /End the pipeline with one notification/);
 });

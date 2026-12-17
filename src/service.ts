@@ -1,3 +1,4 @@
+import { stagePreviewResultNotification, startSignalResultActions } from "./signal-result-actions.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { PoolClient } from "pg";
@@ -643,15 +644,19 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
          ON CONFLICT DO NOTHING`,
         [workspaceId, projectId, artifactId, config.OLLAMA_EMBEDDING_MODEL, vector.length, vector, digest(summary)]);
     }
-    await client.query(
+    const analysis = await client.query<{ id: string }>(
       `INSERT INTO research.artifact_analyses
         (workspace_id, project_id, artifact_id, processing_run_id, analysis_type, analysis_version,
          summary_text, result, confidence, model_ref, content_sha256, openwebui_chat_id)
-       VALUES ($1, $2, $3, $4, 'research-analysis', '1.0.0', $5, $6, $7, $8, $9, $10)`,
+       VALUES ($1, $2, $3, $4, 'research-analysis', '1.0.0', $5, $6, $7, $8, $9, $10) RETURNING id`,
       [workspaceId, projectId, artifactId, initial.runId, summary,
        { concepts, classifications: emittedClassifications, policy: policy.decision, policy_provider: policy.provider,
          transcription, custom_extraction: customExtraction },
        evidenceConfidence, generatedSummary || customExtraction?.status === "succeeded" ? config.OLLAMA_MODEL : "deterministic", digest(summary), generatedSummaryResult?.chatId ?? extractionChatId]);
+    const resultId = analysis.rows[0]?.id;
+    if (resultId && process.env.SIGNAL_RESULT_ACTIONS_ENABLED === "true") {
+      await stagePreviewResultNotification(client, { workspaceId, projectId }, resultId);
+    }
     for (const entityId of entityIds) await updateConceptMetric(client, workspaceId, projectId, entityId);
     await client.query(
       `UPDATE research.processing_runs SET status = 'succeeded', finished_at = now(), output_sha256 = $2,
@@ -900,6 +905,11 @@ if (process.env.SIGNAL_ANSWER_ENABLED === "true") {
       console.error("[research-processing-service] Signal answer worker startup failed", channel);
     });
   }
+}
+if (process.env.SIGNAL_RESULT_ACTIONS_ENABLED === "true") {
+  void startSignalResultActions().then((close) => { closeSignalAnswerWorkers.push(close); }).catch(() => {
+    console.error("[research-processing-service] Signal Result actions worker startup failed");
+  });
 }
 void main().catch((error) => { console.error("[research-processing-service] fatal", error); process.exitCode = 1; });
 

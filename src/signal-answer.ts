@@ -58,7 +58,7 @@ type Work = {
 
 class WorkspaceUnavailable extends Error {}
 
-async function lockWorkspaceAccess(client: PoolClient, scope: SignalChannel, workspaceId: string, principal: string): Promise<void> {
+export async function lockSignalWorkspaceAccess(client: PoolClient, channel: SignalReleaseChannel, workspaceId: string, principal: string): Promise<void> {
   const key = "billing-preview-" + workspaceId;
   const binding = createHash("sha256").update(JSON.stringify(["preview", workspaceId, principal])).digest("hex");
   await client.query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))", [key]);
@@ -69,7 +69,7 @@ async function lockWorkspaceAccess(client: PoolClient, scope: SignalChannel, wor
        AND CASE WHEN $5::boolean THEN
          w.workspace_key = $2 AND w.metadata->>'billing_preview_binding' = $3
        ELSE w.workspace_key <> $2 AND NOT (w.metadata ? 'billing_preview_binding') END`,
-    [workspaceId, key, binding, principal, scope.channel === "preview"],
+    [workspaceId, key, binding, principal, channel === "preview"],
   );
   if (result.rowCount !== 1) throw new WorkspaceUnavailable();
 }
@@ -121,7 +121,7 @@ async function admit(scope: SignalChannel, producer: Producer, request: z.infer<
   if (expired(request.options.expires_at)) return;
   try {
     const pending = await withWorkspace(workspaceId, async (client) => {
-      await lockWorkspaceAccess(client, scope, workspaceId, principal);
+      await lockSignalWorkspaceAccess(client, scope.channel, workspaceId, principal);
       const project = await client.query("SELECT 1 FROM research.projects WHERE id = $1 AND workspace_id = $2",
         [projectId, workspaceId]);
       if (project.rowCount !== 1) throw new WorkspaceUnavailable();
@@ -177,7 +177,7 @@ async function receive(scope: SignalChannel, producer: Producer, receipt: z.infe
     // Persist the identity before the generation command can be published, so
     // cancellation knows whose OpenWebUI chats it must purge.
     const work = await withWorkspace(workspaceId, async (client) => {
-      await lockWorkspaceAccess(client, scope, workspaceId, principal);
+      await lockSignalWorkspaceAccess(client, scope.channel, workspaceId, principal);
       const saved = await loadWork(client, scope, requestId, principal, workspaceId);
       if (!saved || expired(saved.expiresAt)) return;
       if (operation === "identity.resolve" && receipt.status === "succeeded" &&
@@ -208,7 +208,7 @@ async function receive(scope: SignalChannel, producer: Producer, receipt: z.infe
     });
     if (!work) return;
     await withWorkspace(workspaceId, async (client) => {
-      await lockWorkspaceAccess(client, scope, workspaceId, principal);
+      await lockSignalWorkspaceAccess(client, scope.channel, workspaceId, principal);
       if (expired(work.expiresAt)) return;
       if (operation === "identity.resolve") {
         await generate(scope, producer, client, work, work.openWebUiUserId!);

@@ -43,6 +43,28 @@ const definition = z.strictObject({
   });
 });
 
+export const pilotPipelineDefinition = definition.superRefine((pipeline, context) => {
+  const end = pipeline.steps.at(-1);
+  if (end?.action !== "notify" || pipeline.steps.slice(0, -1).some((step) => step.action !== "map")) {
+    context.addIssue({ code: "custom", path: ["steps"], message: "End the pipeline with one notification" });
+  }
+  if (!end?.inputs.subject || !end.inputs.body) {
+    context.addIssue({ code: "custom", path: ["steps"], message: "Provide the notification title and message" });
+  }
+});
+
+export function previewNotification(pipeline: unknown, result: unknown) {
+  const validated = pilotPipelineDefinition.parse(pipeline);
+  const preview = previewResultPipeline({ pipeline: validated, result });
+  const notification = preview.steps.at(-1);
+  if (!notification) return { ...preview, message: null };
+  const { subject, body } = notification.inputs;
+  if (typeof subject !== "string" || !subject.trim() || typeof body !== "string" || !body.trim()) {
+    throw new Error("The selected result must provide a notification title and message.");
+  }
+  return { ...preview, message: { subject: subject.trim().slice(0, 100), body: body.trim().slice(0, 240) } };
+}
+
 type Json = z.infer<ReturnType<typeof z.json>>;
 type JsonObject = Record<string, Json>;
 
