@@ -6,6 +6,10 @@ import { config } from "./config.js";
 import { withPeriodicHeartbeat } from "./consumer.js";
 import { pool, withWorkspace } from "./db.js";
 import {
+  advancePendingFindingWorkflows, loadFindingWorkflows, queueFindingWorkflow, runFindingWorkflowInput,
+  saveFindingWorkflow, saveFindingWorkflowInput,
+} from "./finding-workflows.js";
+import {
   apiWorkflowTopic, handleApiWorkflowDispatch, listIntegrationWorkflows, loadApiWorkflow, publishPendingGraphqlWorkflows, readGraphqlWorkflowRun,
   readWorkflowSchema, saveApiWorkflow, saveApiWorkflowSchema, startGraphqlWorkflow, startWorkflowSchema,
 } from "./workflow-worker.js";
@@ -34,7 +38,7 @@ const scopedRequest = z.object({
   integration: integrationIdentity.optional(),
   route: z.object({
     handler: z.string(),
-    operation: z.enum(["load", "save", "preview", "test", "api-save", "api-run", "api-run-status", "api-integration-workflows"]),
+    operation: z.enum(["load", "save", "preview", "test", "api-save", "api-run", "api-run-status", "api-integration-workflows", "finding-load", "finding-save", "finding-run"]),
   }),
   options: z.object({ reply_topic: z.string(), expires_at: z.iso.datetime({ offset: true }) }),
   payload: z.record(z.string(), z.unknown()),
@@ -163,6 +167,20 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
     const project = await client.query("SELECT 1 FROM research.projects WHERE id=$1 AND workspace_id=$2 AND status='active'",
       [workspace.projectId, workspace.workspaceId]);
     if (!project.rowCount) throw new UserError("Select an active project.");
+    if (route.operation === "finding-load") {
+      return loadFindingWorkflows(client, workspace, principal, channel);
+    }
+    if (route.operation === "finding-save") {
+      const saved = await saveFindingWorkflow(client, workspace, principal, channel, saveFindingWorkflowInput.parse(payload));
+      if (!saved) throw new UserError("This finding workflow changed. Reload it before saving again.");
+      return { findingWorkflow: saved };
+    }
+    if (route.operation === "finding-run") {
+      const recipient = identity.parse(payload).verified_email;
+      const result = await queueFindingWorkflow(client, workspace, principal, channel, id, recipient, runFindingWorkflowInput.parse(payload));
+      if (result.error) throw new UserError(result.error);
+      return result;
+    }
     if (route.operation === "api-integration-workflows") {
       return listIntegrationWorkflows(client, workspace.workspaceId, principal, channel);
     }
@@ -223,8 +241,17 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
   });
 }
 
+async function publishSignalNotification(
+  producer: Producer, channel: SignalReleaseChannel, runId: string, kind: "automatic" | "test",
+  recipient: string, subject: string, body: string,
+): Promise<void> {
+  await producer.send({ topic: routeFor(channel).notificationTopic, timeout: 4000, messages: [{ key: runId, value: JSON.stringify({
+    schema_version: 1, release_channel: channel, run_id: runId, kind,
+    recipient_email: recipient, subject, body,
+  }) }] });
+}
+
 export async function publishPendingResultNotifications(channel: SignalReleaseChannel, producer: Producer): Promise<void> {
-  const { notificationTopic } = routeFor(channel);
   const { rows } = await pool.query<{ workspace_id: string; run_id: string }>(
     "SELECT * FROM research.pending_result_actions($1)", [channel],
   );
@@ -250,10 +277,7 @@ export async function publishPendingResultNotifications(channel: SignalReleaseCh
         await client.query("UPDATE research.result_action_runs SET status='cancelled' WHERE id=$1", [runId]);
         return;
       }
-      await producer.send({ topic: notificationTopic, timeout: 4000, messages: [{ key: runId, value: JSON.stringify({
-        schema_version: 1, release_channel: channel, run_id: runId, kind: pending.kind,
-        recipient_email: pending.recipient_email, subject: pending.subject, body: pending.body,
-      }) }] });
+      await publishSignalNotification(producer, channel, runId, pending.kind, pending.recipient_email, pending.subject, pending.body);
       await client.query("UPDATE research.result_action_runs SET status='queued', queued_at=now() WHERE id=$1", [runId]);
     });
   }
@@ -312,6 +336,15 @@ export async function startSignalResultActions(channel: SignalReleaseChannel): P
     }).finally(() => { inFlight = undefined; });
   }, 3000);
   timer.unref();
+  let findingRelay: Promise<void> | undefined;
+  const findingTimer = setInterval(() => {
+    findingRelay ??= advancePendingFindingWorkflows(channel, (runId, recipient, title, message) =>
+      publishSignalNotification(producer, channel, runId, "automatic", recipient, title, message)
+    ).catch(() => {
+      console.warn("[signal-finding-workflows] relay delayed");
+    }).finally(() => { findingRelay = undefined; });
+  }, 3000);
+  findingTimer.unref();
   let workflowRelay: Promise<void> | undefined;
   let nextCleanup = 0;
   let nextWarning = 0;
@@ -333,7 +366,8 @@ export async function startSignalResultActions(channel: SignalReleaseChannel): P
   return async () => {
     clearInterval(timer);
     clearInterval(relay);
-    await Promise.all([inFlight, workflowRelay]);
+    clearInterval(findingTimer);
+    await Promise.all([inFlight, workflowRelay, findingRelay]);
     await Promise.allSettled([consumer.disconnect(), producer.disconnect()]);
   };
 }
