@@ -5,7 +5,10 @@ import { z } from "zod";
 import { config } from "./config.js";
 import { withPeriodicHeartbeat } from "./consumer.js";
 import { pool, withWorkspace } from "./db.js";
-import { apiWorkflowTopic, handleApiWorkflowDispatch, loadApiWorkflow, saveApiWorkflow, saveApiWorkflowSchema } from "./workflow-worker.js";
+import {
+  apiWorkflowTopic, handleApiWorkflowDispatch, loadApiWorkflow, publishPendingGraphqlWorkflows, readGraphqlWorkflowRun,
+  readWorkflowSchema, saveApiWorkflow, saveApiWorkflowSchema, startGraphqlWorkflow, startWorkflowSchema,
+} from "./workflow-worker.js";
 import { previewNotification, pilotPipelineDefinition } from "./result-pipeline.js";
 import { lockSignalWorkspaceAccess, type SignalReleaseChannel } from "./signal-answer.js";
 
@@ -25,7 +28,7 @@ const scopedRequest = z.object({
   spec_version: z.literal("async.request.v1"),
   request_id: z.uuidv4(),
   client_id: principalSchema,
-  route: z.object({ handler: z.string(), operation: z.enum(["load", "save", "preview", "test", "api-save"]) }),
+  route: z.object({ handler: z.string(), operation: z.enum(["load", "save", "preview", "test", "api-save", "api-run", "api-run-status"]) }),
   options: z.object({ reply_topic: z.string(), expires_at: z.iso.datetime({ offset: true }) }),
   payload: z.record(z.string(), z.unknown()),
 });
@@ -161,6 +164,12 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
       ]);
       return { workflow, results: results.rows.map(({ id, title }) => ({ id, title: title || "Research result" })), runs: runs.rows, ...api };
     }
+    if (route.operation === "api-run") {
+      return startGraphqlWorkflow(client, startWorkflowSchema.parse(payload), principal, channel);
+    }
+    if (route.operation === "api-run-status") {
+      return readGraphqlWorkflowRun(client, readWorkflowSchema.parse(payload), principal, channel);
+    }
     if (route.operation === "api-save") {
       const input = saveApiWorkflowSchema.parse(payload);
       const apiWorkflow = await saveApiWorkflow(client, input, principal, channel);
@@ -288,9 +297,28 @@ export async function startSignalResultActions(channel: SignalReleaseChannel): P
     }).finally(() => { inFlight = undefined; });
   }, 3000);
   timer.unref();
+  let workflowRelay: Promise<void> | undefined;
+  let nextCleanup = 0;
+  let nextWarning = 0;
+  const relay = setInterval(() => {
+    workflowRelay ??= (async () => {
+      if (Date.now() >= nextCleanup) {
+        await pool.query("SELECT research.reap_graphql_workflow_runs($1)", [channel]);
+        nextCleanup = Date.now() + 60_000;
+      }
+      await publishPendingGraphqlWorkflows(channel, producer);
+    })().catch(() => {
+      if (Date.now() >= nextWarning) {
+        console.warn("[signal-result-actions] GraphQL workflow dispatch delayed");
+        nextWarning = Date.now() + 60_000;
+      }
+    }).finally(() => { workflowRelay = undefined; });
+  }, 2000);
+  relay.unref();
   return async () => {
     clearInterval(timer);
-    await inFlight;
+    clearInterval(relay);
+    await Promise.all([inFlight, workflowRelay]);
     await Promise.allSettled([consumer.disconnect(), producer.disconnect()]);
   };
 }

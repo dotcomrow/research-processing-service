@@ -1,11 +1,12 @@
 import { z } from "zod";
+import type { Producer } from "kafkajs";
 import type { PoolClient } from "pg";
-import { withWorkspace } from "./db.js";
+import { pool, withWorkspace } from "./db.js";
 import { lockSignalWorkspaceAccess, WorkspaceUnavailable, type SignalReleaseChannel } from "./signal-answer.js";
 import { apiWorkflowDefinition, executeApiWorkflow, WorkflowStepError } from "./workflow-http.js";
 
 type Scope = { workspaceId: string; projectId: string };
-const apiDefinitionFields = "id,name,definition,enabled,revision,credential_hash IS NOT NULL AS \"hasCredential\"";
+const apiDefinitionFields = "id,name,definition,enabled,revision";
 
 export const saveApiWorkflowSchema = z.strictObject({
   workspaceId: z.uuid(),
@@ -15,7 +16,6 @@ export const saveApiWorkflowSchema = z.strictObject({
   definition: apiWorkflowDefinition,
   enabled: z.boolean(),
   revision: z.number().int().min(0).max(2147483646),
-  credentialHash: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
 });
 
 export async function loadApiWorkflow(client: PoolClient, scope: Scope, principal: string, channel: SignalReleaseChannel) {
@@ -36,16 +36,16 @@ export async function saveApiWorkflow(
   client: PoolClient, input: z.infer<typeof saveApiWorkflowSchema>, principal: string, channel: SignalReleaseChannel,
 ) {
   const values = [input.workspaceId, input.projectId, principal, channel, input.name, JSON.stringify(input.definition),
-    input.enabled, input.credentialHash ?? null];
+    input.enabled];
   const { rows: [workflow] } = await client.query(input.revision === 0
-    ? `INSERT INTO research.api_workflows (workspace_id,project_id,principal_id,release_channel,name,definition,enabled,credential_hash)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8)
+    ? `INSERT INTO research.api_workflows (workspace_id,project_id,principal_id,release_channel,name,definition,enabled)
+       VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
        ON CONFLICT (workspace_id,project_id,principal_id,release_channel) DO NOTHING RETURNING ${apiDefinitionFields}`
     : `UPDATE research.api_workflows SET name=$5,definition=$6::jsonb,enabled=$7,
-         credential_hash=CASE WHEN $10::boolean THEN $8 ELSE credential_hash END,revision=revision+1
-       WHERE workspace_id=$1 AND project_id=$2 AND principal_id=$3 AND release_channel=$4 AND revision=$9
+         revision=revision+1
+       WHERE workspace_id=$1 AND project_id=$2 AND principal_id=$3 AND release_channel=$4 AND revision=$8
        RETURNING ${apiDefinitionFields}`,
-    input.revision === 0 ? values : [...values, input.revision, input.credentialHash !== undefined]);
+    input.revision === 0 ? values : [...values, input.revision]);
   return workflow;
 }
 
@@ -79,7 +79,7 @@ async function claim(event: Dispatch) {
     }
     const { rows: [run] } = await client.query<{ input: Input; definition: unknown; eligible: boolean }>(
       `SELECT r.input, f.definition, (w.status='active' AND p.status='active' AND f.enabled
-            AND f.credential_hash IS NOT NULL AND f.revision=r.workflow_revision
+            AND f.revision=r.workflow_revision
             AND research.result_action_workspace_channel(w.id,w.workspace_key,w.metadata)=$3
             AND research.is_active_workspace_user(w.id,f.principal_id,$3='preview')) IS TRUE AS eligible
         FROM research.api_workflow_runs r JOIN research.api_workflows f ON f.id=r.workflow_id AND f.workspace_id=r.workspace_id
@@ -120,4 +120,88 @@ export async function handleApiWorkflowDispatch(
       [event.runId, status, JSON.stringify(output), error, channel],
     );
   });
+}
+
+const scopeFields = { workspaceId: z.uuid(), projectId: z.uuid(), verified_email: z.email().max(254), workflowId: z.uuid() };
+export const startWorkflowSchema = z.strictObject({
+  ...scopeFields,
+  idempotencyKey: z.string().regex(/^[a-zA-Z0-9._:-]{1,128}$/),
+  input: z.record(z.string().min(1).max(64), z.json()),
+});
+export const readWorkflowSchema = z.strictObject({ ...scopeFields, runId: z.uuid() });
+
+export async function startGraphqlWorkflow(
+  client: PoolClient, input: z.infer<typeof startWorkflowSchema>, principal: string, channel: SignalReleaseChannel,
+) {
+  const { rows: [workflow] } = await client.query<{ enabled: boolean; revision: number; definition: unknown }>(
+    `SELECT enabled,revision,definition FROM research.api_workflows
+      WHERE id=$1 AND workspace_id=$2 AND project_id=$3 AND principal_id=$4 AND release_channel=$5 FOR UPDATE`,
+    [input.workflowId, input.workspaceId, input.projectId, principal, channel],
+  );
+  if (!workflow) return { error: "workflow_unavailable" };
+  const body = JSON.stringify(input.input);
+  if (Buffer.byteLength(body) > 8192) return { error: "workflow_input_too_large" };
+  const { rows: [existing] } = await client.query<{ id: string; status: string; same_input: boolean }>(
+    `SELECT id,status,input=$4::jsonb AS same_input FROM research.api_workflow_runs
+      WHERE workspace_id=$1 AND workflow_id=$2 AND idempotency_key=$3 AND release_channel=$5`,
+    [input.workspaceId, input.workflowId, input.idempotencyKey, body, channel],
+  );
+  if (existing) return existing.same_input
+    ? { runId: existing.id, status: existing.status }
+    : { error: "idempotency_key_conflict" };
+  if (!workflow.enabled) return { error: "workflow_paused" };
+  const definition = apiWorkflowDefinition.parse(workflow.definition);
+  if (!Object.hasOwn(input.input, definition.inputField)) return { error: "required_input_missing" };
+  if (Object.keys(input.input).length !== 1) return { error: "unexpected_input_fields" };
+
+  const { rows: [limits] } = await client.query<{ runs: number; pending: number; bytes: number }>(
+    `SELECT count(*) FILTER (WHERE created_at > now() - interval '1 hour')::int AS runs,
+            count(*) FILTER (WHERE status IN ('queued','running'))::int AS pending,
+            octet_length(($3::jsonb)::text) AS bytes
+      FROM research.api_workflow_runs WHERE workspace_id=$1 AND workflow_id=$2 AND release_channel=$4
+        AND (created_at > now() - interval '1 hour' OR status IN ('queued','running'))`,
+    [input.workspaceId, input.workflowId, body, channel],
+  );
+  if (!limits || limits.bytes > 8192) return { error: "workflow_input_too_large" };
+  if (limits.runs >= 60 || limits.pending >= 10) return { error: "workflow_run_limit" };
+  const { rows: [run] } = await client.query<{ runId: string; status: string }>(
+    `INSERT INTO research.api_workflow_runs (workspace_id,workflow_id,workflow_revision,release_channel,idempotency_key,input)
+      VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING id AS "runId",status`,
+    [input.workspaceId, input.workflowId, workflow.revision, channel, input.idempotencyKey, body],
+  );
+  return run!;
+}
+
+export async function readGraphqlWorkflowRun(
+  client: PoolClient, input: z.infer<typeof readWorkflowSchema>, principal: string, channel: SignalReleaseChannel,
+) {
+  const { rows: [run] } = await client.query(
+    `SELECT r.id AS "runId",r.status,r.output,r.error_code AS error
+      FROM research.api_workflow_runs r JOIN research.api_workflows f ON f.id=r.workflow_id AND f.workspace_id=r.workspace_id
+      WHERE r.id=$1 AND r.workspace_id=$2 AND f.project_id=$3 AND f.id=$4 AND f.principal_id=$5
+        AND f.release_channel=$6 AND r.release_channel=$6`,
+    [input.runId, input.workspaceId, input.projectId, input.workflowId, principal, channel],
+  );
+  return run ?? { error: "run_unavailable" };
+}
+
+export async function publishPendingGraphqlWorkflows(channel: SignalReleaseChannel, producer: Producer) {
+  const { rows } = await pool.query<{ run_id: string; workspace_id: string }>(
+    "SELECT * FROM research.pending_graphql_workflow_runs($1)", [channel],
+  );
+  for (const { run_id: runId, workspace_id: workspaceId } of rows) {
+    await withWorkspace(workspaceId, async (client) => {
+      const run = await client.query(
+        `SELECT 1 FROM research.api_workflow_runs WHERE id=$1 AND workspace_id=$2 AND release_channel=$3
+          AND status='queued' AND dispatched_at IS NULL FOR UPDATE SKIP LOCKED`,
+        [runId, workspaceId, channel],
+      );
+      if (!run.rowCount) return;
+      await producer.send({
+        topic: apiWorkflowTopic(channel), timeout: 4000,
+        messages: [{ key: runId, value: JSON.stringify({ version: 1, channel, workspaceId, runId }) }],
+      });
+      await client.query("UPDATE research.api_workflow_runs SET dispatched_at=now() WHERE id=$1", [runId]);
+    });
+  }
 }
