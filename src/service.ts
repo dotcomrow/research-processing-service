@@ -1,4 +1,4 @@
-import { stagePreviewResultNotification, startSignalResultActions } from "./signal-result-actions.js";
+import { stageResultNotification, startSignalResultActions } from "./signal-result-actions.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { PoolClient } from "pg";
@@ -655,7 +655,7 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
        evidenceConfidence, generatedSummary || customExtraction?.status === "succeeded" ? config.OLLAMA_MODEL : "deterministic", digest(summary), generatedSummaryResult?.chatId ?? extractionChatId]);
     const resultId = analysis.rows[0]?.id;
     if (resultId && process.env.SIGNAL_RESULT_ACTIONS_ENABLED === "true") {
-      await stagePreviewResultNotification(client, { workspaceId, projectId }, resultId);
+      await stageResultNotification(client, { workspaceId, projectId }, resultId);
     }
     for (const entityId of entityIds) await updateConceptMetric(client, workspaceId, projectId, entityId);
     await client.query(
@@ -907,9 +907,11 @@ if (process.env.SIGNAL_ANSWER_ENABLED === "true") {
   }
 }
 if (process.env.SIGNAL_RESULT_ACTIONS_ENABLED === "true") {
-  void startSignalResultActions().then((close) => { closeSignalAnswerWorkers.push(close); }).catch(() => {
-    console.error("[research-processing-service] Signal Result actions worker startup failed");
-  });
+  for (const channel of ["preview", "production"] as const) {
+    void startSignalResultActions(channel).then((close) => { closeSignalAnswerWorkers.push(close); }).catch(() => {
+      console.error("[research-processing-service] Signal Result actions worker startup failed", channel);
+    });
+  }
 }
 void main().catch((error) => { console.error("[research-processing-service] fatal", error); process.exitCode = 1; });
 
