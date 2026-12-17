@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Producer } from "kafkajs";
 import type { PoolClient } from "pg";
@@ -122,7 +123,21 @@ export async function handleApiWorkflowDispatch(
   });
 }
 
-const scopeFields = { workspaceId: z.uuid(), projectId: z.uuid(), verified_email: z.email().max(254), workflowId: z.uuid() };
+const scopeFields = { workspaceId: z.uuid(), projectId: z.uuid(), workflowId: z.uuid() };
+
+export async function listIntegrationWorkflows(
+  client: PoolClient, workspaceId: string, principal: string, channel: SignalReleaseChannel,
+) {
+  const { rows } = await client.query(
+    `SELECT f.id, f.name, f.project_id AS "projectId", p.name AS "projectName"
+       FROM research.api_workflows f
+       JOIN research.projects p ON p.id=f.project_id AND p.workspace_id=f.workspace_id
+      WHERE f.workspace_id=$1 AND f.principal_id=$2 AND f.release_channel=$3 AND p.status='active'
+      ORDER BY p.name, f.name, f.id LIMIT 200`,
+    [workspaceId, principal, channel],
+  );
+  return { workflows: rows };
+}
 export const startWorkflowSchema = z.strictObject({
   ...scopeFields,
   idempotencyKey: z.string().regex(/^[a-zA-Z0-9._:-]{1,128}$/),
@@ -132,7 +147,11 @@ export const readWorkflowSchema = z.strictObject({ ...scopeFields, runId: z.uuid
 
 export async function startGraphqlWorkflow(
   client: PoolClient, input: z.infer<typeof startWorkflowSchema>, principal: string, channel: SignalReleaseChannel,
+  integrationId?: string,
 ) {
+  const key = integrationId
+    ? "~" + createHash("sha256").update(JSON.stringify([integrationId, input.idempotencyKey])).digest("hex")
+    : input.idempotencyKey;
   const { rows: [workflow] } = await client.query<{ enabled: boolean; revision: number; definition: unknown }>(
     `SELECT enabled,revision,definition FROM research.api_workflows
       WHERE id=$1 AND workspace_id=$2 AND project_id=$3 AND principal_id=$4 AND release_channel=$5 FOR UPDATE`,
@@ -143,8 +162,9 @@ export async function startGraphqlWorkflow(
   if (Buffer.byteLength(body) > 8192) return { error: "workflow_input_too_large" };
   const { rows: [existing] } = await client.query<{ id: string; status: string; same_input: boolean }>(
     `SELECT id,status,input=$4::jsonb AS same_input FROM research.api_workflow_runs
-      WHERE workspace_id=$1 AND workflow_id=$2 AND idempotency_key=$3 AND release_channel=$5`,
-    [input.workspaceId, input.workflowId, input.idempotencyKey, body, channel],
+      WHERE workspace_id=$1 AND workflow_id=$2 AND idempotency_key=$3 AND release_channel=$5
+        AND integration_id IS NOT DISTINCT FROM $6::uuid`,
+    [input.workspaceId, input.workflowId, key, body, channel, integrationId ?? null],
   );
   if (existing) return existing.same_input
     ? { runId: existing.id, status: existing.status }
@@ -165,22 +185,23 @@ export async function startGraphqlWorkflow(
   if (!limits || limits.bytes > 8192) return { error: "workflow_input_too_large" };
   if (limits.runs >= 60 || limits.pending >= 10) return { error: "workflow_run_limit" };
   const { rows: [run] } = await client.query<{ runId: string; status: string }>(
-    `INSERT INTO research.api_workflow_runs (workspace_id,workflow_id,workflow_revision,release_channel,idempotency_key,input)
-      VALUES ($1,$2,$3,$4,$5,$6::jsonb) RETURNING id AS "runId",status`,
-    [input.workspaceId, input.workflowId, workflow.revision, channel, input.idempotencyKey, body],
+    `INSERT INTO research.api_workflow_runs (workspace_id,workflow_id,workflow_revision,release_channel,idempotency_key,input,integration_id)
+      VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7) RETURNING id AS "runId",status`,
+    [input.workspaceId, input.workflowId, workflow.revision, channel, key, body, integrationId ?? null],
   );
   return run!;
 }
 
 export async function readGraphqlWorkflowRun(
   client: PoolClient, input: z.infer<typeof readWorkflowSchema>, principal: string, channel: SignalReleaseChannel,
+  integrationId?: string,
 ) {
   const { rows: [run] } = await client.query(
     `SELECT r.id AS "runId",r.status,r.output,r.error_code AS error
       FROM research.api_workflow_runs r JOIN research.api_workflows f ON f.id=r.workflow_id AND f.workspace_id=r.workspace_id
       WHERE r.id=$1 AND r.workspace_id=$2 AND f.project_id=$3 AND f.id=$4 AND f.principal_id=$5
-        AND f.release_channel=$6 AND r.release_channel=$6`,
-    [input.runId, input.workspaceId, input.projectId, input.workflowId, principal, channel],
+        AND f.release_channel=$6 AND r.release_channel=$6 AND ($7::uuid IS NULL OR r.integration_id=$7)`,
+    [input.runId, input.workspaceId, input.projectId, input.workflowId, principal, channel, integrationId ?? null],
   );
   return run ?? { error: "run_unavailable" };
 }
