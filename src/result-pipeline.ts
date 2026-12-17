@@ -68,7 +68,7 @@ export function previewNotification(pipeline: unknown, result: unknown) {
 type Json = z.infer<ReturnType<typeof z.json>>;
 type JsonObject = Record<string, Json>;
 
-function readPath(root: Json, keys: string[]): Json | undefined {
+export function readPath(root: Json, keys: string[]): Json | undefined {
   let current: Json | undefined = root;
   for (const key of keys) {
     if (current === null || typeof current !== "object" || !Object.hasOwn(current, key)) return undefined;
