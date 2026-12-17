@@ -9,6 +9,7 @@
     "build": "tsc -p tsconfig.json",
     "dev": "tsx watch src/service.ts",
     "start": "node dist/service.js",
+    "preview:result-pipeline": "tsx src/preview-result-pipeline.ts",
     "test": "node --import tsx --test test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
