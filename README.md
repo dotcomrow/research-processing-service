@@ -46,6 +46,8 @@ npm install
 npm run dev
 ```
 
+See [Signal result actions](docs/result-pipelines.md) for the pipeline preview and integration design.
+
 Validation:
 
 ```sh

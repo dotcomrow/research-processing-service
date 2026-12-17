@@ -1,0 +1,49 @@
+{
+  "pipeline": {
+    "version": 1,
+    "trigger": "research.processing.succeeded",
+    "when": {
+      "match": "all",
+      "conditions": [
+        { "path": ["confidence"], "operator": "atLeast", "value": 0.8 },
+        { "path": ["tags"], "operator": "contains", "value": "customer demand" }
+      ]
+    },
+    "steps": [
+      {
+        "id": "prepare",
+        "action": "map",
+        "inputs": {
+          "title": { "reference": { "from": "result", "path": ["title"] } },
+          "summary": { "reference": { "from": "result", "path": ["summary"] } }
+        }
+      },
+      {
+        "id": "classify",
+        "action": "webhook",
+        "inputs": {
+          "connection": { "literal": "example-classifier" },
+          "summary": { "reference": { "from": "prepare", "path": ["summary"] } }
+        }
+      },
+      {
+        "id": "email",
+        "action": "email",
+        "inputs": {
+          "template": { "literal": "example-signal-digest" },
+          "title": { "reference": { "from": "prepare", "path": ["title"] } },
+          "category": { "reference": { "from": "classify", "path": ["category"] } }
+        }
+      }
+    ]
+  },
+  "result": {
+    "title": "Interest in offline sync",
+    "summary": "Multiple customers asked for offline access in recent interviews.",
+    "confidence": 0.91,
+    "tags": ["Customer demand"]
+  },
+  "sampleOutputs": {
+    "classify": { "category": "feature request" }
+  }
+}
