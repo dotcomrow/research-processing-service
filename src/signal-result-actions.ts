@@ -5,6 +5,7 @@ import { z } from "zod";
 import { config } from "./config.js";
 import { withPeriodicHeartbeat } from "./consumer.js";
 import { pool, withWorkspace } from "./db.js";
+import { apiWorkflowTopic, handleApiWorkflowDispatch, loadApiWorkflow, saveApiWorkflow, saveApiWorkflowSchema } from "./workflow-worker.js";
 import { previewNotification, pilotPipelineDefinition } from "./result-pipeline.js";
 import { lockSignalWorkspaceAccess, type SignalReleaseChannel } from "./signal-answer.js";
 
@@ -24,7 +25,7 @@ const scopedRequest = z.object({
   spec_version: z.literal("async.request.v1"),
   request_id: z.uuidv4(),
   client_id: principalSchema,
-  route: z.object({ handler: z.string(), operation: z.enum(["load", "save", "preview", "test"]) }),
+  route: z.object({ handler: z.string(), operation: z.enum(["load", "save", "preview", "test", "api-save"]) }),
   options: z.object({ reply_topic: z.string(), expires_at: z.iso.datetime({ offset: true }) }),
   payload: z.record(z.string(), z.unknown()),
 });
@@ -150,14 +151,21 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
     if (!project.rowCount) throw new UserError("Select an active project.");
     if (route.operation === "load") {
       const workflow = await workflowFor(client, workspace, principal, channel);
-      const [results, runs] = await Promise.all([
+      const [results, runs, api] = await Promise.all([
         client.query<Result>(resultQuery + " ORDER BY aa.created_at DESC, aa.id DESC LIMIT 20", [workspace.workspaceId,workspace.projectId]),
         workflow ? client.query(
           `SELECT id, status, kind, created_at AS "createdAt" FROM research.result_action_runs
             WHERE workspace_id=$1 AND workflow_id=$2 ORDER BY created_at DESC LIMIT 10`, [workspace.workspaceId,workflow.id])
           : Promise.resolve({ rows: [] }),
+        loadApiWorkflow(client, workspace, principal, channel),
       ]);
-      return { workflow, results: results.rows.map(({ id, title }) => ({ id, title: title || "Research result" })), runs: runs.rows };
+      return { workflow, results: results.rows.map(({ id, title }) => ({ id, title: title || "Research result" })), runs: runs.rows, ...api };
+    }
+    if (route.operation === "api-save") {
+      const input = saveApiWorkflowSchema.parse(payload);
+      const apiWorkflow = await saveApiWorkflow(client, input, principal, channel);
+      if (!apiWorkflow) throw new UserError("This API workflow changed. Reload it before saving again.");
+      return { apiWorkflow };
     }
     if (route.operation === "save") {
       const { name, definition, enabled, revision } = saveDefinition.parse(payload);
@@ -242,10 +250,15 @@ export async function startSignalResultActions(channel: SignalReleaseChannel): P
   await producer.connect();
   try {
     await consumer.connect();
-    await consumer.subscribe({ topic: requestTopic, fromBeginning: true });
-    await consumer.run({ eachMessage: async ({ message, heartbeat }) => {
+    const workflowTopic = apiWorkflowTopic(channel);
+    await consumer.subscribe({ topics: [requestTopic, workflowTopic], fromBeginning: true });
+    await consumer.run({ partitionsConsumedConcurrently: 2, eachMessage: async ({ topic, message, heartbeat }) => {
       let value: unknown;
       try { value = JSON.parse(message.value?.toString() ?? "null"); } catch { return; }
+      if (topic === workflowTopic) {
+        await withPeriodicHeartbeat(() => handleApiWorkflowDispatch(channel, value), heartbeat);
+        return;
+      }
       const parsed = scopedRequest.safeParse(value);
       if (!parsed.success || parsed.data.route.handler !== handler || parsed.data.options.reply_topic !== responseTopic
             || Date.parse(parsed.data.options.expires_at) <= Date.now()) return;

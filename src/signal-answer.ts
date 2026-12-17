@@ -56,7 +56,7 @@ type Work = {
   openWebUiUserId: string | null;
 };
 
-class WorkspaceUnavailable extends Error {}
+export class WorkspaceUnavailable extends Error {}
 
 export async function lockSignalWorkspaceAccess(client: PoolClient, channel: SignalReleaseChannel, workspaceId: string, principal: string): Promise<void> {
   const key = "billing-preview-" + workspaceId;
