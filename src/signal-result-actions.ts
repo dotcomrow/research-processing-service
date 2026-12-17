@@ -6,7 +6,7 @@ import { config } from "./config.js";
 import { withPeriodicHeartbeat } from "./consumer.js";
 import { pool, withWorkspace } from "./db.js";
 import {
-  apiWorkflowTopic, handleApiWorkflowDispatch, loadApiWorkflow, publishPendingGraphqlWorkflows, readGraphqlWorkflowRun,
+  apiWorkflowTopic, handleApiWorkflowDispatch, listIntegrationWorkflows, loadApiWorkflow, publishPendingGraphqlWorkflows, readGraphqlWorkflowRun,
   readWorkflowSchema, saveApiWorkflow, saveApiWorkflowSchema, startGraphqlWorkflow, startWorkflowSchema,
 } from "./workflow-worker.js";
 import { previewNotification, pilotPipelineDefinition } from "./result-pipeline.js";
@@ -23,12 +23,19 @@ function routeFor(channel: SignalReleaseChannel) {
 
 const uuid = z.uuid();
 const principalSchema = z.string().regex(/^google:[A-Za-z0-9_-]{1,128}$/);
-const identity = z.object({ workspaceId: uuid, projectId: uuid, verified_email: z.email().max(254) });
+const projectScope = z.object({ workspaceId: uuid, projectId: uuid });
+const identity = projectScope.extend({ verified_email: z.email().max(254) });
+const integrationIdentity = z.strictObject({ id: z.uuidv4(), owner: principalSchema });
+const integrationPrincipal = z.string().regex(/^signal-integration:[0-9a-f-]{36}$/);
 const scopedRequest = z.object({
   spec_version: z.literal("async.request.v1"),
   request_id: z.uuidv4(),
-  client_id: principalSchema,
-  route: z.object({ handler: z.string(), operation: z.enum(["load", "save", "preview", "test", "api-save", "api-run", "api-run-status"]) }),
+  client_id: z.union([principalSchema, integrationPrincipal]),
+  integration: integrationIdentity.optional(),
+  route: z.object({
+    handler: z.string(),
+    operation: z.enum(["load", "save", "preview", "test", "api-save", "api-run", "api-run-status", "api-integration-workflows"]),
+  }),
   options: z.object({ reply_topic: z.string(), expires_at: z.iso.datetime({ offset: true }) }),
   payload: z.record(z.string(), z.unknown()),
 });
@@ -140,10 +147,14 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
   if (event.route.handler !== trustedRoute.handler || event.options.reply_topic !== trustedRoute.responseTopic) {
     throw new UserError("This request belongs to a different Signal environment.");
   }
-  const { client_id: principal, route, payload, request_id: id } = event;
-  const workspace = identity.parse({
-    workspaceId: payload.workspaceId, projectId: payload.projectId, verified_email: payload.verified_email,
-  });
+  const { client_id: caller, integration, route, payload, request_id: id } = event;
+  const principal = integration?.owner ?? caller;
+  const workflowInvocation = route.operation === "api-run" || route.operation === "api-run-status";
+  const validCaller = integration
+    ? caller === `signal-integration:${integration.id}` && workflowInvocation
+    : principalSchema.safeParse(caller).success;
+  if (!validCaller) throw new UserError("This caller cannot use the requested Signal operation.");
+  const workspace = projectScope.parse(payload);
   return withWorkspace(workspace.workspaceId, async (client) => {
     await lockSignalWorkspaceAccess(client, channel, workspace.workspaceId, principal);
     if (!await activeWorkflowUser(client, workspace.workspaceId, principal, channel)) {
@@ -152,6 +163,9 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
     const project = await client.query("SELECT 1 FROM research.projects WHERE id=$1 AND workspace_id=$2 AND status='active'",
       [workspace.projectId, workspace.workspaceId]);
     if (!project.rowCount) throw new UserError("Select an active project.");
+    if (route.operation === "api-integration-workflows") {
+      return listIntegrationWorkflows(client, workspace.workspaceId, principal, channel);
+    }
     if (route.operation === "load") {
       const workflow = await workflowFor(client, workspace, principal, channel);
       const [results, runs, api] = await Promise.all([
@@ -164,11 +178,12 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
       ]);
       return { workflow, results: results.rows.map(({ id, title }) => ({ id, title: title || "Research result" })), runs: runs.rows, ...api };
     }
-    if (route.operation === "api-run") {
-      return startGraphqlWorkflow(client, startWorkflowSchema.parse(payload), principal, channel);
-    }
-    if (route.operation === "api-run-status") {
-      return readGraphqlWorkflowRun(client, readWorkflowSchema.parse(payload), principal, channel);
+    if (workflowInvocation) {
+      const { verified_email: _verifiedEmail, ...input } = payload;
+      if (route.operation === "api-run") {
+        return startGraphqlWorkflow(client, startWorkflowSchema.parse(input), principal, channel, integration?.id);
+      }
+      return readGraphqlWorkflowRun(client, readWorkflowSchema.parse(input), principal, channel, integration?.id);
     }
     if (route.operation === "api-save") {
       const input = saveApiWorkflowSchema.parse(payload);
@@ -177,8 +192,8 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
       return { apiWorkflow };
     }
     if (route.operation === "save") {
-      const { name, definition, enabled, revision } = saveDefinition.parse(payload);
-      const values = [workspace.workspaceId, workspace.projectId, principal, workspace.verified_email, name, JSON.stringify(definition), enabled, channel];
+      const { name, definition, enabled, revision, verified_email } = saveDefinition.parse(payload);
+      const values = [workspace.workspaceId, workspace.projectId, principal, verified_email, name, JSON.stringify(definition), enabled, channel];
       const workflow = await client.query<Workflow>(revision === 0
         ? `INSERT INTO research.result_action_workflows (workspace_id,project_id,principal_id,recipient_email,name,definition,enabled,release_channel)
            VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8) ON CONFLICT (workspace_id,project_id,principal_id) DO NOTHING
@@ -202,7 +217,7 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
     const { message } = previewNotification(workflow.definition, resultFields(result));
     if (!message) throw new UserError("This result does not match the workflow criteria.");
     // A test uses the current authenticated recipient and shares the same outbox as automatic runs.
-    await client.query("UPDATE research.result_action_workflows SET recipient_email=$1 WHERE id=$2", [workspace.verified_email, workflow.id]);
+    await client.query("UPDATE research.result_action_workflows SET recipient_email=$1 WHERE id=$2", [input.verified_email, workflow.id]);
     await stageRun(client, workspace, workflow, result.id, "test", `signal-result-test:${id}`, message);
     return { status: "pending", test: true };
   });
