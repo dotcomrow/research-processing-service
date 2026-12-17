@@ -44,6 +44,7 @@ spec:
             - { name: KAFKA_SASL_USERNAME, valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: KAFKA_SASL_USERNAME } } }
             - { name: KAFKA_SASL_PASSWORD, valueFrom: { secretKeyRef: { name: research-data-platform-runtime, key: KAFKA_SASL_PASSWORD } } }
             - { name: SIGNAL_ANSWER_ENABLED, value: "true" }
+            - { name: SIGNAL_RESULT_ACTIONS_ENABLED, value: "true" }
             - { name: SIGNAL_PREVIEW_KAFKA_USERNAME, valueFrom: { secretKeyRef: { name: signal-preview-openwebui-identity-caller, key: KAFKA_SASL_USERNAME } } }
             - { name: SIGNAL_PRODUCTION_KAFKA_USERNAME, valueFrom: { secretKeyRef: { name: signal-production-openwebui-identity-caller, key: KAFKA_SASL_USERNAME } } }
             - { name: SIGNAL_PREVIEW_KAFKA_PASSWORD, valueFrom: { secretKeyRef: { name: signal-preview-openwebui-identity-caller, key: KAFKA_SASL_PASSWORD } } }
