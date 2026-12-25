@@ -1,0 +1,152 @@
+import { z } from "zod";
+import type { PoolClient } from "pg";
+import { readReviewEvidence } from "./review-evidence.js";
+import { readPath } from "./result-pipeline.js";
+
+type Json = z.infer<ReturnType<typeof z.json>>;
+type Row = Record<string, Json>;
+type QueryClient = Pick<PoolClient,"query">;
+const id = z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/);
+const path = z.string().max(160).regex(/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,7}$/)
+  .refine(s=>s.split(".").every(p=>!["__proto__","prototype","constructor"].includes(p)));
+const scalar = z.union([z.string().max(500),z.number(),z.boolean(),z.null()]);
+const rule = z.discriminatedUnion("operator",[
+  z.strictObject({field:path,operator:z.literal("exists")}),
+  z.strictObject({field:path,operator:z.literal("equals"),value:scalar}),
+  z.strictObject({field:path,operator:z.literal("contains"),value:z.string().min(1).max(500)}),
+  z.strictObject({field:path,operator:z.literal("atLeast"),value:z.number()}),
+  z.strictObject({field:path,operator:z.literal("atMost"),value:z.number()}),
+]);
+const stage = z.strictObject({
+  id, name:z.string().trim().min(1).max(100), input:id,
+  rules:z.strictObject({match:z.enum(["all","any"]),conditions:z.array(rule).max(20)}),
+  groupBy:z.array(z.strictObject({field:path,as:id})).max(5),
+  outputs:z.array(z.enum(["notification","email","api"])).max(3),
+});
+export const datasetDefinition = z.strictObject({
+  version:z.literal(1), stages:z.array(stage).min(1).max(12),
+}).superRefine(({stages},ctx)=>{
+  const seen=new Set(["project"]);
+  for(const [i,s] of stages.entries()) {
+    if(seen.has(s.id)||!seen.has(s.input)) ctx.addIssue({code:"custom",path:["stages",i],message:"Stage IDs must be unique and inputs must be the project or an earlier stage."});
+    if(new Set(s.groupBy.map(x=>x.as)).size!==s.groupBy.length) ctx.addIssue({code:"custom",path:["stages",i,"groupBy"],message:"Group aliases must be unique."});
+    if(new Set(s.outputs).size!==s.outputs.length) ctx.addIssue({code:"custom",path:["stages",i,"outputs"],message:"Each output action may only appear once per stage."});
+    seen.add(s.id);
+  }
+});
+export type DatasetDefinition=z.infer<typeof datasetDefinition>;
+type Rule=z.infer<typeof rule>;
+const get=(row:Row,field:string)=>readPath(row,field.split("."));
+function matches(row:Row,rule:Rule):boolean {
+  const actual=get(row,rule.field);
+  if(rule.operator==="exists") return actual!==null && actual!==undefined && actual!=="";
+  if(rule.operator==="equals") return actual!==undefined && actual===rule.value;
+  if(rule.operator==="contains") return typeof actual==="string" ? actual.toLowerCase().includes(rule.value.toLowerCase())
+    : Array.isArray(actual) && actual.some(x=>typeof x==="string"&&x.toLowerCase()===rule.value.toLowerCase());
+  return typeof actual==="number" && (rule.operator==="atLeast"?actual>=rule.value:actual<=rule.value);
+}
+
+const maximum=2000;
+export async function loadProjectDataset(client:QueryClient,workspaceId:string,projectId:string) {
+  // Choose the latest revision of the source record, then collapse identical
+  // copies in the same product/source. Never treat repeated snapshots as new reports.
+  const {rows}=await client.query<{
+    id:string; title:string|null; url:string|null; source:string; metadata:Row; market:Row|null;
+    summary:string|null; extraction:unknown; analyzed:boolean;
+  }>(`WITH scoped AS (
+    SELECT a.id,a.title,a.canonical_url AS url,a.source_metadata AS metadata,a.content_sha256,a.captured_at,a.published_at,
+      sc.source_type_key AS source,a.source_connection_id,
+      CASE WHEN sc.source_type_key='google-play' THEN nullif(a.source_metadata->>'package_id','')
+           WHEN sc.source_type_key='apple-app-store' THEN nullif(a.source_metadata->>'track_id','') END AS product,
+      aa.id IS NOT NULL AS analyzed,aa.summary_text AS summary,aa.result->'custom_extraction' AS extraction
+    FROM research.artifacts a JOIN research.source_connections sc ON sc.id=a.source_connection_id AND sc.workspace_id=a.workspace_id
+    LEFT JOIN LATERAL (SELECT id,summary_text,result FROM research.artifact_analyses
+      WHERE artifact_id=a.id AND workspace_id=a.workspace_id AND project_id=a.project_id AND analysis_type='research-analysis'
+      ORDER BY created_at DESC,id LIMIT 1) aa ON true
+    WHERE a.workspace_id=$1 AND a.project_id=$2 AND a.deleted_at IS NULL
+  ), listing AS (
+    SELECT DISTINCT ON (source,product,metadata->>'country') source,product,metadata->>'country' AS country,metadata
+    FROM scoped WHERE product IS NOT NULL AND metadata->>'record_kind'='listing'
+    ORDER BY source,product,metadata->>'country',captured_at DESC,id
+  ), revisions AS (
+    SELECT DISTINCT ON (source,coalesce(product,source_connection_id::text),
+      CASE WHEN product IS NOT NULL AND metadata->>'record_kind'='listing' THEN 'listing:'||coalesce(metadata->>'country','')
+        ELSE coalesce(nullif(metadata->>'review_id',''),id::text) END) *
+    FROM scoped
+    ORDER BY source,coalesce(product,source_connection_id::text),
+      CASE WHEN product IS NOT NULL AND metadata->>'record_kind'='listing' THEN 'listing:'||coalesce(metadata->>'country','')
+        ELSE coalesce(nullif(metadata->>'review_id',''),id::text) END,
+      published_at DESC NULLS LAST,captured_at DESC,id
+  ), unique_records AS (
+    SELECT DISTINCT ON (source,coalesce(product,source_connection_id::text),content_sha256) *
+    FROM revisions ORDER BY source,coalesce(product,source_connection_id::text),content_sha256,analyzed DESC,captured_at DESC,id
+  )
+  SELECT r.id,r.title,r.url,r.source,r.metadata,r.summary,r.extraction,r.analyzed,l.metadata AS market
+    FROM unique_records r LEFT JOIN listing l ON l.source=r.source AND l.product=r.product
+      AND l.country IS NOT DISTINCT FROM r.metadata->>'country'
+    ORDER BY r.captured_at DESC,r.id LIMIT $3`,[workspaceId,projectId,maximum+1]);
+  const truncated=rows.length>maximum;
+  const dataset:Row[]=rows.slice(0,maximum).map(r=>{
+    const review=readReviewEvidence(r.extraction);
+    const market=r.market??r.metadata;
+    const product=r.metadata.package_id??r.metadata.track_id??null;
+    const app=r.metadata.app_name??r.market?.app_name??null;
+    const custom=r.extraction && typeof r.extraction==="object" && "status" in r.extraction && r.extraction.status==="succeeded" && "output" in r.extraction
+       ? z.json().safeParse(r.extraction.output):null;
+    // Limit the generic extraction surface; a single oversized custom result
+    // must not dominate the bounded preview request.
+    const extraction=review ?? (custom?.success&&JSON.stringify(custom.data).length<=8000?custom.data:null);
+    return {id:r.id,title:r.title,source:r.source,url:r.url,summary:r.summary?.slice(0,1000)??null,
+      analyzed:r.analyzed,product,app,review:review??null,extraction,
+      metadata:r.metadata,market:{rating:market.app_rating??market.rating??null,
+        ratingCount:market.app_rating_count??market.rating_count??null,
+        downloadsLowerBound:r.source==="google-play"?(market.downloads_lower_bound??null):null,
+        audienceMeasure:r.source==="apple-app-store"?"rating-count-proxy":r.source==="google-play"?"download-band":null},
+      evidenceIds:[r.id]};
+  });
+  return {dataset,truncated};
+}
+
+/** SQL performs aggregation, using bound JSON data instead of user SQL. */
+async function groupRecords(client:QueryClient,rows:Row[],fields:z.infer<typeof stage>["groupBy"]):Promise<Row[]> {
+  const inputs=rows.flatMap(row=>{
+    const keys=fields.map(f=>get(row,f.field));
+    // Missing, null, empty or structured values cannot create a recurring group.
+    if(keys.some(k=>k===undefined||k===null||k===""||typeof k==="object"))return [];
+    return [{key:Object.fromEntries(fields.map((f,i)=>[f.as,keys[i]])),evidence:Array.isArray(row.evidenceIds)?row.evidenceIds:[]}];
+  });
+  if(!inputs.length)return [];
+  const result=await client.query<{key:Row;count:number;evidence_ids:Json[]}>(
+    `WITH members AS (SELECT value->'key' AS group_key,value->'evidence' AS evidence
+      FROM jsonb_array_elements($1::jsonb)), counts AS (
+      SELECT group_key,count(*)::int AS count FROM members GROUP BY group_key
+    ), distinct_evidence AS (
+      SELECT DISTINCT group_key,x FROM members CROSS JOIN LATERAL jsonb_array_elements(evidence) x
+    ), ranked_evidence AS (
+      SELECT group_key,x,row_number() OVER (PARTITION BY group_key ORDER BY x) AS position FROM distinct_evidence
+    ), sample AS (
+      SELECT group_key,jsonb_agg(x ORDER BY x) AS evidence_ids FROM ranked_evidence WHERE position<=20 GROUP BY group_key
+    ) SELECT c.group_key AS key,c.count,coalesce(s.evidence_ids,'[]'::jsonb) AS evidence_ids FROM counts c LEFT JOIN sample s USING(group_key)
+       ORDER BY count DESC,c.group_key`,[JSON.stringify(inputs)]);
+  return result.rows.map(r=>({group:r.key,count:r.count,evidenceIds:r.evidence_ids}));
+}
+
+export async function previewDatasetWorkflow(client:QueryClient,definition:unknown,source:Row[],truncated=false) {
+  const pipeline=datasetDefinition.parse(definition);
+  if(source.length>maximum)throw new Error("Dataset exceeds preview limit");
+  const datasets=new Map<string,Row[]>([["project",source]]);
+  const stages=[];
+  for(const s of pipeline.stages){
+    const input=datasets.get(s.input)!;
+    const filtered=input.filter(row=>!s.rules.conditions.length||(s.rules.match==="all"
+      ?s.rules.conditions.every(rule=>matches(row,rule)):s.rules.conditions.some(rule=>matches(row,rule))));
+    const output=s.groupBy.length?await groupRecords(client,filtered,s.groupBy):filtered;
+    datasets.set(s.id,output);
+    stages.push({id:s.id,name:s.name,input:s.input,inputCount:input.length,matchedCount:filtered.length,outputCount:output.length,
+      // Return lightweight samples, not the full dataset or potentially large raw fields.
+      sample:output.slice(0,3).map(r=>r.group?{group:r.group,count:r.count,evidenceIds:r.evidenceIds}:
+        {title:r.title,source:r.source,app:r.app,product:r.product,market:r.market,review:r.review,extraction:JSON.stringify(r.extraction??null).length<=2000?r.extraction:null,evidenceIds:r.evidenceIds}),
+      actions:s.outputs.map(action=>({action,recordCount:output.length,status:"preview-only"}))});
+  }
+  return {inputCount:source.length,analyzedCount:source.filter(r=>r.analyzed===true).length,truncated,stages};
+}

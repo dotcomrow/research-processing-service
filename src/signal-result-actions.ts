@@ -14,6 +14,7 @@ import {
   readWorkflowSchema, saveApiWorkflow, saveApiWorkflowSchema, startGraphqlWorkflow, startWorkflowSchema,
 } from "./workflow-worker.js";
 import { previewNotification, pilotPipelineDefinition } from "./result-pipeline.js";
+import { advanceDatasetWorkflows, datasetPreviewInput, datasetSaveInput, loadDatasetWorkflow, previewProjectDataset, saveDatasetWorkflow } from "./dataset-workflow-store.js";
 import { readReviewEvidence } from "./review-evidence.js";
 import { lockSignalWorkspaceAccess, type SignalReleaseChannel } from "./signal-answer.js";
 
@@ -39,7 +40,7 @@ const scopedRequest = z.object({
   integration: integrationIdentity.optional(),
   route: z.object({
     handler: z.string(),
-    operation: z.enum(["load", "save", "preview", "test", "api-save", "api-run", "api-run-status", "api-integration-workflows", "finding-load", "finding-save", "finding-run"]),
+    operation: z.enum(["load", "save", "preview", "test", "api-save", "api-run", "api-run-status", "api-integration-workflows", "finding-load", "finding-save", "finding-run", "dataset-load", "dataset-save", "dataset-preview"]),
   }),
   options: z.object({ reply_topic: z.string(), expires_at: z.iso.datetime({ offset: true }) }),
   payload: z.record(z.string(), z.unknown()),
@@ -171,6 +172,13 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
     const project = await client.query("SELECT 1 FROM research.projects WHERE id=$1 AND workspace_id=$2 AND status='active'",
       [workspace.projectId, workspace.workspaceId]);
     if (!project.rowCount) throw new UserError("Select an active project.");
+    if (route.operation === "dataset-load") return loadDatasetWorkflow(client, workspace, principal, channel);
+    if (route.operation === "dataset-preview") return previewProjectDataset(client, workspace, datasetPreviewInput.parse(payload).definition);
+    if (route.operation === "dataset-save") {
+      const saved = await saveDatasetWorkflow(client, workspace, principal, channel, datasetSaveInput.parse(payload));
+      if (!saved) throw new UserError("This workflow changed. Reload before saving.");
+      return { datasetWorkflow: saved };
+    }
     if (route.operation === "finding-load") {
       return loadFindingWorkflows(client, workspace, principal, channel);
     }
@@ -368,11 +376,20 @@ export async function startSignalResultActions(channel: SignalReleaseChannel): P
     }).finally(() => { workflowRelay = undefined; });
   }, 2000);
   relay.unref();
+  let datasetRelay: Promise<void> | undefined;
+  const datasetTimer = setInterval(() => {
+    datasetRelay ??= advanceDatasetWorkflows(channel).catch(() =>
+      console.warn("[signal-dataset-workflows] scheduled evaluation delayed")
+    ).finally(() => { datasetRelay = undefined; });
+  }, 60_000);
+  datasetTimer.unref();
   return async () => {
+    clearInterval(datasetTimer);
     clearInterval(timer);
     clearInterval(relay);
     clearInterval(findingTimer);
-    await Promise.all([inFlight, workflowRelay, findingRelay]);
+    await Promise.all([inFlight, workflowRelay, findingRelay, datasetRelay]);
     await Promise.allSettled([consumer.disconnect(), producer.disconnect()]);
   };
 }
+
