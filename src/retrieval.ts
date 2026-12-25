@@ -76,6 +76,13 @@ const discoveryQuery = `WITH scoped AS (
 ), unique_reports AS (
   SELECT DISTINCT ON (content_sha256) * FROM latest
   ORDER BY content_sha256, (review IS NOT NULL) DESC, (id IS NOT NULL) DESC, captured_at DESC, id
+), conservative AS (
+  SELECT id, artifact_id, title, canonical_url, excerpt, created_at, captured_at, published_at, content_sha256, app, product, origin,
+    CASE WHEN review->>'paymentEvidence' = 'yes' AND
+      (review->>'evidenceQuote') ~* '\\m(attempt(s|ed|ing)?|tr(y|ies|ied|ying)|pending|declined|failed|threaten(ed|ing)?|automatic(ally)?|sign(ed)? (me|us) up|invoice|free trial|would pay|want to pay)\\M'
+      AND NOT (review->>'evidenceQuote') ~* '\\m((I|we)[[:space:]]+(have[[:space:]]+|already[[:space:]]+)?(paid|pay|bought|purchased|was charged|were charged)|(they|you|it)[[:space:]]+(have[[:space:]]+)?charged[[:space:]]+(me|us|my card|our card))\\M'
+    THEN review || '{"paymentEvidence":"unclear","paidFor":"","reason":"The quoted passage does not establish a completed software payment."}'::jsonb ELSE review END AS review
+  FROM unique_reports
 ), reports AS (
   SELECT *, coalesce(nullif(review->>'problemKey',''), '#' || id::text) AS job,
     (review->>'paymentEvidence' = 'yes') IS TRUE AS paid,
@@ -85,7 +92,7 @@ const discoveryQuery = `WITH scoped AS (
      WHERE lower(concat_ws(' ', app, title, excerpt, review->>'problemKey', review->>'paidFor')) LIKE pattern.value) AS score,
     CASE WHEN review IS NULL THEN (SELECT count(*) FROM regexp_matches(lower(excerpt), '\\m(paid|paying|purchased|bought|subscribed|subscription|license)\\M', 'g'))
       ELSE 0 END AS possible_spend
-  FROM unique_reports
+  FROM conservative
 ), jobs AS (
   SELECT job, count(review)::int AS reports, count(DISTINCT product)::int AS products,
     count(*) FILTER (WHERE issue)::int AS problems, count(*) FILTER (WHERE benefit)::int AS benefits,
@@ -176,3 +183,4 @@ export function answerContext(question: string, rows: Evidence[], discovery: boo
   ].filter(Boolean).join("\n");
   return { citations, prompt: `${instructions}\n\nQuestion: ${question}\n\nEvidence:\n${evidence}` };
 }
+
