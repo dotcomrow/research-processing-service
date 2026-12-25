@@ -23,12 +23,24 @@ function normalizeWhitespace(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
+// A billing attempt is a complaint, not a transaction. Preserve the validated
+// quote and stance rather than discard a useful review or invent a purchase.
+export function conservativelyAssessPayment(evidence: ReviewEvidence): ReviewEvidence {
+  if (evidence.paymentEvidence !== "yes") return evidence;
+  const quote = evidence.evidenceQuote;
+  const uncertain = /\b(?:attempt(?:s|ed|ing)?|tr(?:y|ies|ied|ying)|pending|declined|failed|threaten(?:ed|ing)?|automat(?:ic|ically)|sign(?:ed)? (?:me|us) up|invoice|free trial|would pay|want to pay)\b/i.test(quote);
+  const completed = /\b(?:I|we)\s+(?:have\s+|already\s+)?(?:paid|pay|bought|purchased|was charged|were charged)\b|\b(?:they|you|it)\s+(?:have\s+)?charged\s+(?:me|us|my card|our card)\b/i.test(quote);
+  if (uncertain && !completed) return {...evidence, paymentEvidence:"unclear", paidFor:"",
+    reason:"The quoted passage does not establish a completed software payment."};
+  return evidence;
+}
+
 export function parseReviewEvidence(value: unknown, sourceText: string): ReviewEvidence {
   const evidence = reviewEvidence.parse(value);
   if (!normalizeWhitespace(sourceText).includes(normalizeWhitespace(evidence.evidenceQuote))) {
     throw new Error("evidenceQuote must occur in the source text");
   }
-  return evidence;
+  return conservativelyAssessPayment(evidence);
 }
 
 // Only the processing worker sets this profile and verifies the quote against the
@@ -42,5 +54,6 @@ const successfulReview = z.object({
 
 export function readReviewEvidence(customExtraction: unknown): ReviewEvidence | null {
   const stored = successfulReview.safeParse(customExtraction);
-  return stored.success ? stored.data.output : null;
+  return stored.success ? conservativelyAssessPayment(stored.data.output) : null;
 }
+
