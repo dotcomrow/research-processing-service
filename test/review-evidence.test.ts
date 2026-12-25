@@ -64,3 +64,18 @@ test("unmarked JSON extraction still follows the configured schema without revie
   assert.deepEqual(parseJsonExtraction('{"problem":"export"}', config, ""), { problem: "export" });
   assert.throws(() => parseJsonExtraction("{}", config, ""), /output\.problem is required/);
 });
+
+
+test("attempted billing and enrollment are unknown, while completed payment remains supported", () => {
+  for (const quote of ["They continue attempting to bill my card for almost $1,000.", "There is a subscription service they automatically sign you up for.", "They tried to charge me."]) {
+    const bad = {...review,evidenceQuote:quote};
+    const assessed = parseReviewEvidence(bad, quote);
+    assert.equal(assessed.paymentEvidence,"unclear");
+    assert.equal(assessed.paidFor,"");
+    assert.equal(assessed.evidenceQuote,quote);
+    assert.equal(assessed.stance,"mixed");
+    assert.equal(readReviewEvidence({...stored,output:bad})?.paymentEvidence,"unclear");
+  }
+  const quote="I paid for Team calendar but they tried to charge me again.";
+  assert.equal(parseReviewEvidence({...review,evidenceQuote:quote}, quote).paymentEvidence,"yes");
+});
