@@ -726,17 +726,17 @@ async function handleQuestion(event: ResearchEvent): Promise<void> {
         [retrievalId, rank++, item.id, item.artifact_id, Number(item.score)]);
     }
     await client.query("UPDATE research.retrieval_runs SET status = 'succeeded', finished_at = now(), metrics = $2 WHERE id = $1",
-      [retrievalId, { result_count: evidence.rows.length, strategy: evidence.discovery ? "review-v1" : "keyword" }]);
+      [retrievalId, { result_count: evidence.rows.length, strategy: evidence.discovery ? "review-v1" : "keyword", coverage: evidence.coverage }]);
     await client.query("UPDATE research.research_questions SET status = 'answering' WHERE id = $1", [questionId]);
     return { question, retrievalId, actorPrincipalId, openWebUiUserId,
-      evidence: evidence.rows, discovery: evidence.discovery };
+      evidence: evidence.rows, discovery: evidence.discovery, coverage: evidence.coverage };
   });
 
   await recordAction({ workspaceId, projectId, actorPrincipalId: retrieved.actorPrincipalId,
     actionKey: "research_question.answer", resourceType: "research_question", resourceId: questionId,
     correlationId: event.correlation_id, status: "running" });
 
-  const { prompt, citations: openWebUiCitations } = answerContext(retrieved.question, retrieved.evidence, retrieved.discovery);
+  const { prompt, citations: openWebUiCitations } = answerContext(retrieved.question, retrieved.evidence, retrieved.discovery, retrieved.coverage);
   const answerConfidence = retrieved.evidence.length > 0 ? 0.8 : 0.2;
   const generatedResult = await generateForUser({
     openWebUiUserId: retrieved.openWebUiUserId,

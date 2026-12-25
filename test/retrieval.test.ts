@@ -42,12 +42,13 @@ test("discovery groups the scoped corpus before sampling, includes contrasting a
   const workspace = randomUUID(), project = randomUUID();
   let sequence = 0;
   const insert = async (review?: ReviewEvidence, options: { product?: string; reviewId?: string; digest?: string;
-    space?: string; project?: string; deleted?: boolean; kind?: string; excerpt?: string; published?: number } = {}) => {
+    space?: string; project?: string; deleted?: boolean; kind?: string; excerpt?: string; published?: number; queued?: boolean } = {}) => {
     const id = randomUUID(), space = options.space ?? workspace, scope = options.project ?? project;
     const source = { provider: "apple-app-store", record_kind: options.kind ?? "review", app_name: "Calendar",
       track_id: options.product ?? "1", review_id: options.reviewId ?? id };
     await db.query("INSERT INTO research.artifacts VALUES ($1,$2,$3,'A title','https://example.org',$4,$5,$6,$7,$8)",
       [id, space, scope, ++sequence, options.published ?? 1, options.digest ?? id, JSON.stringify(source), options.deleted ? 1 : null]);
+    if (options.queued) return id;
     const excerpt = options.excerpt ?? (review ? reviewAnalysis(review).summary : "A recent comment");
     const provenance = review ? { review_v1: parseReviewEvidence(review, review.evidenceQuote) } : {};
     await db.query("INSERT INTO research.evidence_items VALUES ($1,$1,$2,$3,$4,$5,$6)",
@@ -57,8 +58,16 @@ test("discovery groups the scoped corpus before sampling, includes contrasting a
   const client = db as unknown as Parameters<typeof retrieveEvidence>[0];
   const find = (q: string) => retrieveEvidence(client, workspace, project, q);
   assert.deepEqual((await find(question)).rows, []);
+  const queued = await insert(undefined, { queued: true });
+  const pending = await find(question);
+  assert.deepEqual(pending.rows, []);
+  assert.deepEqual(pending.coverage, { total: 1, analyzed: 0, eligible: 0 });
+  const pendingContext = answerContext(question, pending.rows, pending.discovery, pending.coverage);
+  assert.equal(pendingContext.citations.length, 0);
+  assert.match(pendingContext.prompt, /1 distinct non-listing records; 0 have validated review-v1 fields; 0 have usable evidence; 0 selected citations/);
   const buyer = await insert(payment, { reviewId: "a" });
   await insert(undefined, { reviewId: "a" }); // A second collection did not run the profile.
+  await insert(undefined, { reviewId: "a", queued: true }); // A duplicate queued copy must not undo valid evidence.
   await insert(payment, { reviewId: "b", digest: "duplicate-body" });
   await insert(payment, { reviewId: "c", digest: "duplicate-body" });
   const happy = await insert(benefit, { product: "2" });
@@ -70,10 +79,12 @@ test("discovery groups the scoped corpus before sampling, includes contrasting a
   await insert(payment, { kind: "listing" });
   for (let i = 0; i < 25; i++) await insert(undefined, { excerpt: "I would pay for better offline support." });
 
-  const { rows, terms } = await find(question);
+  const { rows, terms, coverage } = await find(question);
   assert.deepEqual(terms, []);
   assert.equal(rows.length, 12);
-  assert.equal(rows[0]?.total, 29);
+  assert.equal(rows[0]?.total, 30);
+  assert.deepEqual(coverage, { total: 30, analyzed: 4, eligible: 29 });
+  assert(!rows.some((row) => row.artifact_id === queued));
   assert.equal(rows[0]?.analyzed, 4);
   assert.equal(rows[0]?.purchases, 2);
   assert.equal(rows[0]?.benefits, 1);
@@ -81,7 +92,8 @@ test("discovery groups the scoped corpus before sampling, includes contrasting a
   assert.equal(rows[0]?.products, 2);
   assert(rows.some((row) => row.id === buyer));
   assert(rows.some((row) => row.id === happy));
-  const context = answerContext(question, rows, true);
+  const context = answerContext(question, rows, true, coverage);
+  assert.match(context.prompt, /30 distinct non-listing records; 4 have validated review-v1 fields; 29 have usable evidence; 12 selected citations/);
   assert(context.prompt.includes(payment.evidenceQuote));
   assert(context.prompt.includes(benefit.evidenceQuote));
   assert(context.prompt.includes("payment unknown"));
