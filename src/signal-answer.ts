@@ -145,8 +145,8 @@ async function admit(scope: SignalChannel, producer: Producer, request: z.infer<
 
 async function generate(scope: SignalChannel, producer: Producer, client: PoolClient, work: Work, userId: string): Promise<void> {
   if (work.openWebUiUserId && work.openWebUiUserId !== userId) throw new WorkspaceUnavailable();
-  const { rows, discovery } = await retrieveEvidence(client, work.workspaceId, work.projectId, work.question);
-  const { prompt, citations } = answerContext(work.question, rows, discovery);
+  const { rows, discovery, coverage } = await retrieveEvidence(client, work.workspaceId, work.projectId, work.question);
+  const { prompt, citations } = answerContext(work.question, rows, discovery, coverage);
   await forward(scope, producer, work, "answer.generate", {
     workspace_id: work.workspaceId, project_id: work.projectId,
     openwebui_user_id: userId, question: work.question,
