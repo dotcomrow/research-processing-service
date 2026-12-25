@@ -52,9 +52,18 @@ const keywordQuery = `SELECT ei.id, ei.artifact_id, a.title, a.canonical_url, co
 const discoveryQuery = `WITH scoped AS (
   SELECT ei.id, a.id AS artifact_id, a.title, a.canonical_url, coalesce(ei.excerpt, '') AS excerpt,
     ei.created_at, a.captured_at, a.published_at, a.content_sha256,
-    a.source_metadata->>'app_name' AS app, a.source_metadata->>'track_id' AS product,
-    CASE WHEN a.source_metadata->>'provider' = 'apple-app-store' AND a.source_metadata->>'review_id' IS NOT NULL
-      THEN 'apple:' || (a.source_metadata->>'track_id') || ':' || (a.source_metadata->>'review_id')
+    a.source_metadata->>'app_name' AS app,
+    CASE
+      WHEN a.source_metadata->>'provider' = 'apple-app-store' AND nullif(a.source_metadata->>'track_id','') IS NOT NULL
+        THEN 'apple:' || (a.source_metadata->>'track_id')
+      WHEN a.source_metadata->>'provider' = 'google-play' AND nullif(a.source_metadata->>'package_id','') IS NOT NULL
+        THEN 'google-play:' || (a.source_metadata->>'package_id')
+      ELSE NULL END AS product,
+    CASE
+      WHEN a.source_metadata->>'provider' = 'apple-app-store' AND nullif(a.source_metadata->>'track_id','') IS NOT NULL AND nullif(a.source_metadata->>'review_id','') IS NOT NULL
+        THEN 'apple:' || (a.source_metadata->>'track_id') || ':' || (a.source_metadata->>'review_id')
+      WHEN a.source_metadata->>'provider' = 'google-play' AND nullif(a.source_metadata->>'package_id','') IS NOT NULL AND nullif(a.source_metadata->>'review_id','') IS NOT NULL
+        THEN 'google-play:' || (a.source_metadata->>'package_id') || ':' || (a.source_metadata->>'review_id')
       ELSE a.id::text END AS origin, ei.provenance->'review_v1' AS review
   FROM research.artifacts a
   LEFT JOIN research.evidence_items ei ON a.id = ei.artifact_id AND a.workspace_id = ei.workspace_id AND a.project_id = ei.project_id
@@ -137,7 +146,7 @@ function reviewExcerpt(item: Evidence): string {
   const review = item.review;
   if (!review) return `Unclassified excerpt (payment unknown): ${item.excerpt}`;
   const job = review.problemKey
-    ? `Job ${review.problemKey}. Reports ${item.reports}, identified Apple apps ${item.products}, problems ${item.problems}, benefits ${item.benefits}, possible software purchases ${item.purchases}.`
+    ? `Job ${review.problemKey}. Reports ${item.reports}, identified store apps ${item.products}, problems ${item.problems}, benefits ${item.benefits}, possible software purchases ${item.purchases}.`
     : "No shared job identified.";
   return [
     job, `AI payment assessment: ${review.paymentEvidence}`, review.paidFor && `Paid for: ${review.paidFor}`,
