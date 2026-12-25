@@ -41,11 +41,12 @@ test("discovery groups the scoped corpus before sampling, includes contrasting a
       excerpt text, provenance jsonb, created_at int);`);
   const workspace = randomUUID(), project = randomUUID();
   let sequence = 0;
-  const insert = async (review?: ReviewEvidence, options: { product?: string; reviewId?: string; digest?: string;
+  const insert = async (review?: ReviewEvidence, options: { product?: string; provider?: string; reviewId?: string; digest?: string;
     space?: string; project?: string; deleted?: boolean; kind?: string; excerpt?: string; published?: number; queued?: boolean } = {}) => {
     const id = randomUUID(), space = options.space ?? workspace, scope = options.project ?? project;
-    const source = { provider: "apple-app-store", record_kind: options.kind ?? "review", app_name: "Calendar",
-      track_id: options.product ?? "1", review_id: options.reviewId ?? id };
+    const provider = options.provider ?? "apple-app-store";
+    const source = { provider, record_kind: options.kind ?? "review", app_name: "Calendar",
+      ...(provider === "google-play" ? { package_id: options.product ?? "com.fixture.calendar" } : { track_id: options.product ?? "1" }), review_id: options.reviewId ?? id };
     await db.query("INSERT INTO research.artifacts VALUES ($1,$2,$3,'A title','https://example.org',$4,$5,$6,$7,$8)",
       [id, space, scope, ++sequence, options.published ?? 1, options.digest ?? id, JSON.stringify(source), options.deleted ? 1 : null]);
     if (options.queued) return id;
@@ -105,6 +106,20 @@ test("discovery groups the scoped corpus before sampling, includes contrasting a
   assert.equal(keyword.rows.length, 12);
   assert(keyword.rows.every((row) => row.excerpt.includes("offline")));
   assert.deepEqual((await find("rainforest")).rows, []);
+  // Android review IDs are scoped by package and store. Repeated collection of
+  // the same Android review is one report, but another package or store is distinct.
+  const android = await insert(payment, {provider:"google-play", product:"com.fixture.calendar", reviewId:"a"});
+  await insert(undefined, {provider:"google-play", product:"com.fixture.calendar", reviewId:"a", queued:true});
+  await insert(benefit, {provider:"google-play", product:"com.fixture.other", reviewId:"a"});
+  await insert(payment, {provider:"google-play", product:"com.fixture.calendar", reviewId:"listing", kind:"listing"});
+  const crossStore = await find(question);
+  assert.deepEqual(crossStore.coverage, {total:32, analyzed:6, eligible:31});
+  assert.equal(crossStore.rows[0]?.reports, 5);
+  assert.equal(crossStore.rows[0]?.products, 4);
+  assert.equal(crossStore.rows[0]?.purchases, 3);
+  assert(crossStore.rows.some(row => row.id === android));
+  assert.match(answerContext(question, crossStore.rows, true, crossStore.coverage).prompt, /identified store apps 4/);
+
 });
 
 test("consumer limits hold for long questions and long evidence without losing citation ordinals", () => {
