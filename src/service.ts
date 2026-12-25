@@ -2,7 +2,7 @@ import { stageResultNotification, startSignalResultActions } from "./signal-resu
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import type { PoolClient } from "pg";
-import { classifyFeedback, deterministicSummary, extractConcepts, questionTerms } from "./analysis.js";
+import { classifyFeedback, deterministicSummary, extractConcepts } from "./analysis.js";
 import { config } from "./config.js";
 import { processResearchMessage, withPeriodicHeartbeat } from "./consumer.js";
 import { pool, withWorkspace } from "./db.js";
@@ -12,7 +12,10 @@ import { generateForUser, purgeOpenWebUiWorkspace, transcribeForUser } from "./o
 import { startPreviewCleanupServer } from "./preview-cleanup-server.js";
 import { startSignalAnswerWorker } from "./signal-answer.js";
 import { evaluateResearchPolicy, type ProjectPolicyRule } from "./rules.js";
-import { parseGeneratedJson, validateGeneratedJson } from "./extraction.js";
+import { parseJsonExtraction } from "./extraction.js";
+import { readReviewEvidence, reviewProfile } from "./review-evidence.js";
+import { reviewAnalysis } from "./review-analysis.js";
+import { retrieveEvidence, answerContext } from "./retrieval.js";
 
 let kafkaReady = false;
 let kafkaFatal = false;
@@ -445,10 +448,13 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
 
   const extractionConfig = record(queryDefinition.ai_extraction);
   const extractionEnabled = extractionConfig.enabled === true;
+  const analyzingReview = extractionEnabled && extractionConfig.profile === reviewProfile;
   let analysisContent = sourceContent;
   let customExtraction: Record<string, unknown> | null = null;
   let extractionChatId: string | null = null;
-  if (extractionEnabled) {
+  if (analyzingReview && sourceMetadata.record_kind === "listing") {
+    customExtraction = { status: "skipped-listing", output_format: "json" };
+  } else if (extractionEnabled) {
     const extractionPrompt = typeof extractionConfig.prompt === "string" ? extractionConfig.prompt.trim() : "";
     if (!extractionPrompt) throw new Error("AI extraction is enabled but its prompt is empty");
     const outputFormat = extractionConfig.output_format === "json" ? "json" : "text";
@@ -456,10 +462,14 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
     const formatInstruction = outputFormat === "json"
       ? `Return only valid JSON without Markdown fences.${Object.keys(schema).length > 0 ? ` The JSON must follow this schema: ${JSON.stringify(schema)}` : ""}`
       : "Return only the extracted text requested by the user.";
+    const source = sourceContent.slice(0, 100000);
+    const input = analyzingReview
+      ? JSON.stringify({ app: sourceMetadata.app_name, title: initial.artifact.title, body: source })
+      : source;
     const generated = await generateForUser({
       openWebUiUserId: initial.openWebUiUserId,
       title: `Task extraction: ${initial.artifact.title ?? artifactId}`,
-      prompt: `${extractionPrompt}\n\n${formatInstruction}\n\nSOURCE CONTENT:\n${sourceContent.slice(0, 100000)}`,
+      prompt: `${extractionPrompt}\n\n${formatInstruction}\n\nSOURCE CONTENT:\n${input}`,
       chatUserMessage: extractionPrompt,
       metadata: { workspace_id: workspaceId, project_id: projectId, artifact_id: artifactId, actor_principal_id: initial.actorPrincipalId, pipeline: "task-ai-extraction", output_format: outputFormat },
       tags: ["suncoast-research", "suncoast-research-extraction"],
@@ -471,9 +481,8 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
       extractionChatId = generated.chatId;
       if (outputFormat === "json") {
         try {
-          const parsed = parseGeneratedJson(generated.text);
-          validateGeneratedJson(parsed, schema);
-          analysisContent = JSON.stringify(parsed);
+          const parsed = parseJsonExtraction(generated.text, extractionConfig, source);
+          if (!analyzingReview) analysisContent = JSON.stringify(parsed);
           customExtraction = { status: "succeeded", output_format: outputFormat, output: parsed, chat_id: generated.chatId };
         } catch (error) {
           customExtraction = { status: "invalid-json", output_format: outputFormat, error: error instanceof Error ? error.message : "invalid JSON", raw_output: generated.text, chat_id: generated.chatId };
@@ -485,8 +494,12 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
     } else customExtraction = { status: "unavailable", output_format: outputFormat };
   }
 
-  const classifications = classifyFeedback(analysisContent);
-  const preliminaryConcepts = extractConcepts(`${initial.artifact.title ?? ""} ${analysisContent}`, 50);
+  if (analyzingReview && customExtraction) customExtraction.profile = reviewProfile;
+  const review = readReviewEvidence(customExtraction);
+  const analyzed = review && reviewAnalysis(review);
+  if (analyzed) analysisContent = analyzed.content;
+  const classifications = analyzed?.classifications ?? classifyFeedback(analysisContent);
+  const preliminaryConcepts = analyzed?.concepts ?? extractConcepts(`${initial.artifact.title ?? ""} ${analysisContent}`, 50);
   const convergence = await loadEvidenceConvergence(
     workspaceId,
     projectId,
@@ -515,8 +528,8 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
     embeddingAvailable: config.OLLAMA_EMBEDDING_ENABLED
   };
   const policy = await evaluateResearchPolicy(policyInput, projectPolicyRules);
-  const fallbackSummary = deterministicSummary(analysisContent, policy.decision.maxSummaryCharacters);
-  const generatedSummaryResult = policy.decision.useAiSummary
+  const fallbackSummary = deterministicSummary(analyzed?.summary ?? analysisContent, policy.decision.maxSummaryCharacters);
+  const generatedSummaryResult = !analyzingReview && policy.decision.useAiSummary
     ? await generateForUser({
       openWebUiUserId: initial.openWebUiUserId,
       title: `Research summary: ${initial.artifact.title ?? artifactId}`,
@@ -530,7 +543,8 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
   const generatedSummary = generatedSummaryResult?.text ?? null;
   const summary = generatedSummary ?? fallbackSummary;
   const concepts = preliminaryConcepts.slice(0, policy.decision.maxConcepts);
-  const evidenceConfidence = generatedSummary ? 0.8 : 0.6;
+  const evidenceConfidence = generatedSummary || review ? 0.8 : 0.6;
+  const summaryModel = generatedSummary || review ? config.OLLAMA_MODEL : "deterministic";
   const emittedClassifications = policy.decision.emitObservations && evidenceConfidence >= policy.decision.minimumConfidence ? classifications : [];
   const vector = policy.decision.createEmbedding ? await embed(summary) : null;
 
@@ -540,7 +554,8 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
         (workspace_id, project_id, artifact_id, evidence_type, excerpt, confidence, provenance)
        VALUES ($1, $2, $3, 'summary', $4, $5, $6) RETURNING id`,
       [workspaceId, projectId, artifactId, summary, evidenceConfidence,
-       { processing_run_id: initial.runId, model: generatedSummary ? config.OLLAMA_MODEL : "deterministic", policy_provider: policy.provider, rule_version: policy.decision.ruleVersion }]);
+       { processing_run_id: initial.runId, model: summaryModel,
+         ...(review ? { review_v1: review } : {}), policy_provider: policy.provider, rule_version: policy.decision.ruleVersion }]);
     const evidenceId = evidenceResult.rows[0].id as string;
     const entityIds: string[] = [];
     for (const concept of concepts) {
@@ -569,7 +584,7 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
          VALUES ($1, $2, $3, $4, $4, $5, $6, $7, 1, $8) RETURNING id`,
         [workspaceId, projectId, entityIds[0] ?? null, classification,
          classification === "strength" ? "positive" : classification === "other" ? "neutral" : "negative",
-         summary, evidenceConfidence, generatedSummary ? config.OLLAMA_MODEL : "builtin-feedback-v1"]);
+         summary, evidenceConfidence, generatedSummary || review ? config.OLLAMA_MODEL : "builtin-feedback-v1"]);
       await client.query("INSERT INTO research.observation_evidence (observation_id, evidence_item_id) VALUES ($1, $2)",
         [observation.rows[0].id, evidenceId]);
     }
@@ -671,7 +686,7 @@ async function handleArtifact(event: ResearchEvent): Promise<void> {
   await recordAction({ workspaceId, projectId, actorPrincipalId: initial.actorPrincipalId,
     actionKey: "artifact.process", resourceType: "processing_run", resourceId: initial.runId,
     correlationId: event.correlation_id, status: "succeeded",
-    metadata: { artifact_id: artifactId, model_ref: generatedSummary ? config.OLLAMA_MODEL : "deterministic" } });
+    metadata: { artifact_id: artifactId, model_ref: summaryModel } });
 
   await publishEvent({
     topic: "research.processing.events.v1", eventType: "research.processing.succeeded",
@@ -696,20 +711,12 @@ async function handleQuestion(event: ResearchEvent): Promise<void> {
     const openWebUiUserId = (questionResult.rows[0].openwebui_user_id as string | null | undefined) ?? null;
     await client.query("UPDATE research.research_questions SET status = 'retrieving' WHERE id = $1", [questionId]);
     const retrievalId = randomUUID();
-    const terms = questionTerms(question);
+    const evidence = await retrieveEvidence(client, workspaceId, projectId, question);
     await client.query(
       `INSERT INTO research.retrieval_runs
         (id, question_id, retrieval_method, query_terms, status, started_at, requested_by)
-       VALUES ($1, $2, 'keyword', $3::jsonb, 'running', now(), $4)`,
-      [retrievalId, questionId, JSON.stringify(terms), actorPrincipalId]);
-    const patterns = terms.map((term) => `%${term}%`);
-    const evidence = await client.query(
-      `SELECT ei.id, ei.excerpt, ei.artifact_id, a.title, a.canonical_url,
-              (SELECT count(*) FROM unnest($2::text[]) AS pattern(value)
-               WHERE lower(coalesce(ei.excerpt, '')) LIKE pattern.value) AS score
-       FROM research.evidence_items ei JOIN research.artifacts a ON a.id = ei.artifact_id
-       WHERE ei.project_id = $1 AND ($3::boolean OR lower(coalesce(ei.excerpt, '')) LIKE ANY($2::text[]))
-       ORDER BY score DESC, ei.created_at DESC LIMIT 12`, [projectId, patterns, patterns.length === 0]);
+       VALUES ($1, $2, $3, $4::jsonb, 'running', now(), $5)`,
+      [retrievalId, questionId, evidence.discovery ? "hybrid" : "keyword", JSON.stringify(evidence.terms), actorPrincipalId]);
     let rank = 1;
     for (const item of evidence.rows) {
       await client.query(
@@ -719,29 +726,22 @@ async function handleQuestion(event: ResearchEvent): Promise<void> {
         [retrievalId, rank++, item.id, item.artifact_id, Number(item.score)]);
     }
     await client.query("UPDATE research.retrieval_runs SET status = 'succeeded', finished_at = now(), metrics = $2 WHERE id = $1",
-      [retrievalId, { result_count: evidence.rowCount }]);
+      [retrievalId, { result_count: evidence.rows.length, strategy: evidence.discovery ? "review-v1" : "keyword" }]);
     await client.query("UPDATE research.research_questions SET status = 'answering' WHERE id = $1", [questionId]);
     return { question, retrievalId, actorPrincipalId, openWebUiUserId,
-      evidence: evidence.rows as Array<{ id: string; excerpt: string; title: string | null; canonical_url: string | null }> };
+      evidence: evidence.rows, discovery: evidence.discovery };
   });
 
   await recordAction({ workspaceId, projectId, actorPrincipalId: retrieved.actorPrincipalId,
     actionKey: "research_question.answer", resourceType: "research_question", resourceId: questionId,
     correlationId: event.correlation_id, status: "running" });
 
-  const evidencePrompt = retrieved.evidence.map((item, index) => `[${index + 1}] ${item.title ?? "Source"}: ${item.excerpt}`).join("\n\n");
+  const { prompt, citations: openWebUiCitations } = answerContext(retrieved.question, retrieved.evidence, retrieved.discovery);
   const answerConfidence = retrieved.evidence.length > 0 ? 0.8 : 0.2;
-  const openWebUiCitations = retrieved.evidence.map((item, index) => ({
-    ordinal: index + 1,
-    evidence_item_id: item.id,
-    excerpt: item.excerpt,
-    artifact_title: item.title,
-    canonical_url: item.canonical_url
-  }));
   const generatedResult = await generateForUser({
     openWebUiUserId: retrieved.openWebUiUserId,
     title: `Research answer: ${retrieved.question}`,
-    prompt: `Answer the question using only the numbered evidence. Cite sources as [1], [2], and so on. If evidence is insufficient, say so.\n\nQuestion: ${retrieved.question}\n\nEvidence:\n${evidencePrompt.slice(0, 24000)}`,
+    prompt,
     chatUserMessage: retrieved.question,
     metadata: {
       kind: "research-answer",
@@ -758,7 +758,7 @@ async function handleQuestion(event: ResearchEvent): Promise<void> {
   });
   const generated = generatedResult?.text ?? null;
   const fallback = retrieved.evidence.length > 0
-    ? `The available evidence indicates:\n\n${retrieved.evidence.slice(0, 5).map((item, index) => `- ${deterministicSummary(item.excerpt, 300)} [${index + 1}]`).join("\n")}`
+    ? `The available evidence indicates:\n\n${openWebUiCitations.slice(0, 5).map((item, index) => `- ${deterministicSummary(item.excerpt, retrieved.discovery ? 900 : 300)} [${index + 1}]`).join("\n")}`
     : "There is not enough collected evidence to answer this question yet.";
   const answer = generated ?? fallback;
 

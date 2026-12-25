@@ -14,6 +14,7 @@ import {
   readWorkflowSchema, saveApiWorkflow, saveApiWorkflowSchema, startGraphqlWorkflow, startWorkflowSchema,
 } from "./workflow-worker.js";
 import { previewNotification, pilotPipelineDefinition } from "./result-pipeline.js";
+import { readReviewEvidence } from "./review-evidence.js";
 import { lockSignalWorkspaceAccess, type SignalReleaseChannel } from "./signal-answer.js";
 
 function routeFor(channel: SignalReleaseChannel) {
@@ -59,15 +60,14 @@ type Result = {
   confidence: string | number | null;
   source: string;
   url: string | null;
+  custom_extraction: unknown;
 };
 type Workflow = { id: string; name: string; definition: unknown; enabled: boolean; revision: number; principal_id: string; release_channel: SignalReleaseChannel };
 type Scope = { workspaceId: string; projectId: string };
 type Request = z.infer<typeof scopedRequest>;
 class UserError extends Error {}
 
-const resultQuery = `SELECT aa.id, a.title, left(aa.summary_text, 2000) AS summary, aa.confidence,
-  sc.source_type_key AS source, a.canonical_url AS url
-  FROM research.artifact_analyses aa
+const resultFrom = `FROM research.artifact_analyses aa
   JOIN research.artifacts a ON a.id = aa.artifact_id AND a.workspace_id = aa.workspace_id AND a.project_id = aa.project_id
   JOIN research.source_connections sc ON sc.id = a.source_connection_id AND sc.workspace_id = aa.workspace_id
   WHERE aa.workspace_id = $1 AND aa.project_id = $2 AND aa.analysis_type = 'research-analysis'`;
@@ -79,11 +79,15 @@ function resultFields(result: Result) {
     confidence: result.confidence === null ? null : Number(result.confidence),
     source: result.source,
     url: result.url,
+    ...readReviewEvidence(result.custom_extraction),
   };
 }
 
 async function resultById(client: PoolClient, scope: Scope, id: string): Promise<Result> {
-  const { rows: [result] } = await client.query<Result>(resultQuery + " AND aa.id = $3", [scope.workspaceId, scope.projectId, id]);
+  const { rows: [result] } = await client.query<Result>(
+    `SELECT aa.id, a.title, left(aa.summary_text, 2000) AS summary, aa.confidence,
+            sc.source_type_key AS source, a.canonical_url AS url, aa.result->'custom_extraction' AS custom_extraction
+      ${resultFrom} AND aa.id = $3`, [scope.workspaceId, scope.projectId, id]);
   if (!result) throw new UserError("That result is no longer available in this project.");
   return result;
 }
@@ -187,7 +191,8 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
     if (route.operation === "load") {
       const workflow = await workflowFor(client, workspace, principal, channel);
       const [results, runs, api] = await Promise.all([
-        client.query<Result>(resultQuery + " ORDER BY aa.created_at DESC, aa.id DESC LIMIT 20", [workspace.workspaceId,workspace.projectId]),
+        client.query<Pick<Result, "id" | "title">>(`SELECT aa.id, a.title ${resultFrom} ORDER BY aa.created_at DESC, aa.id DESC LIMIT 20`,
+          [workspace.workspaceId,workspace.projectId]),
         workflow ? client.query(
           `SELECT id, status, kind, created_at AS "createdAt" FROM research.result_action_runs
             WHERE workspace_id=$1 AND workflow_id=$2 ORDER BY created_at DESC LIMIT 10`, [workspace.workspaceId,workflow.id])
