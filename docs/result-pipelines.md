@@ -36,3 +36,41 @@ Criteria support all or any of the conditions, equality, field presence, text or
 - Configure the same capabilities in preview and production with scoped data and destinations. Exercise live delivery with preview-owned connections and test recipients before enabling workflows for a production workspace.
 
 The first live review should follow one newly saved result from matching through a templated push to the owner's selected device or all devices, with the run visible in Signal. Then add the email handler and web-service connector to the same action contract. This PR exercises matching and data mapping through a local dry run.
+
+
+## Dataset workflows (stage graph)
+
+The Dataset Workflow builder is a separate versioned execution contract, not a
+replacement for the existing saved-result, saved-finding, or API workflow types.
+A project owner configures an ordered graph in which every stage takes either the
+project dataset or one previous stage's output. Stages can filter by all/any of
+their own criteria, aggregate by one to five configurable JSON field paths in
+SQL, and produce a dataset for multiple downstream stages. A grouped row has
+`group` (named keys), `count` (number of input rows), and a bounded sample of
+`evidenceIds` (source artifact IDs). Use a subsequent stage to filter counts.
+The preview includes actual input, match, output counts and three row samples.
+Unknown values fail numeric comparisons and cannot manufacture recurring groups.
+The graph rejects forward references, cycles, duplicate identifiers and unsafe
+paths; it is limited to 12 stages with 20 rules each. Repeat at daily/weekly
+intervals, not through unbounded in-run cycles.
+
+The starting dataset is workspace/project scoped and selects latest revisions
+and current storefront listing metrics, then deduplicates repeated review
+identities and same-product copies. Apple rating counts are not downloads, and
+missing download counts remain null. The 2,000 distinct-record preview cap is
+explicitly surfaced; this first evaluator is intended to validate small/medium
+datasets, not claim whole-market coverage. At most one owner-scoped workflow
+definition is saved per project/channel with optimistic revisions and its latest
+scheduled evaluation. Scheduled evaluations persist a bounded summary and do not
+send email, notifications, or API requests. Selecting output action types shows
+the intended route and matching record count only. Existing live result actions
+remain unchanged.
+
+Next: durable immutable dataset versions and stage runs, cursor/window or
+incremental scans for large datasets, reusable workflows by ID, typed AI
+extraction and investigation stage handlers, and transactional delivery outbox
+adapters for the existing platform notification/email and approved API
+connections. A delivered API response must become a new typed dataset, never an
+untrusted destination or executable rule. Preserve owner/channel authorization,
+permissions rechecks, budgets, idempotency keys, error handling and independent
+delivery attempts. No MFE registry or release-channel changes are required.
