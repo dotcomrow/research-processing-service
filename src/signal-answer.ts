@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { Kafka, type Producer } from "kafkajs";
 import type { PoolClient } from "pg";
 import { z } from "zod";
-import { questionTerms } from "./analysis.js";
+import { retrieveEvidence, answerContext } from "./retrieval.js";
 import { config } from "./config.js";
 import { withPeriodicHeartbeat } from "./consumer.js";
 import { withWorkspace } from "./db.js";
@@ -143,29 +143,14 @@ async function admit(scope: SignalChannel, producer: Producer, request: z.infer<
   }
 }
 
-type Evidence = {id: string; excerpt: string | null; title: string | null; canonical_url: string | null};
-
 async function generate(scope: SignalChannel, producer: Producer, client: PoolClient, work: Work, userId: string): Promise<void> {
   if (work.openWebUiUserId && work.openWebUiUserId !== userId) throw new WorkspaceUnavailable();
-  const terms = questionTerms(work.question).map((term) => `%${term}%`);
-  const {rows} = await client.query<Evidence>(
-    `SELECT ei.id, ei.excerpt, a.title, a.canonical_url
-       FROM research.evidence_items ei JOIN research.artifacts a ON a.id = ei.artifact_id
-      WHERE ei.project_id = $1 AND (cardinality($2::text[]) = 0 OR lower(coalesce(ei.excerpt, '')) LIKE ANY($2::text[]))
-      ORDER BY ei.created_at DESC, ei.id LIMIT 12`, [work.projectId, terms]);
-  const citations = rows.map((item, index) => ({
-    ordinal: index + 1,
-    evidence_item_id: item.id,
-    excerpt: item.excerpt?.slice(0, 1800) ?? null,
-    artifact_title: item.title?.slice(0, 200) ?? null,
-    canonical_url: item.canonical_url?.slice(0, 2000) ?? null,
-    claim_text: null,
-  }));
-  const evidence = citations.map((item) => `[${item.ordinal}] ${item.artifact_title ?? "Source"}: ${item.excerpt ?? ""}`).join("\n\n");
+  const { rows, discovery } = await retrieveEvidence(client, work.workspaceId, work.projectId, work.question);
+  const { prompt, citations } = answerContext(work.question, rows, discovery);
   await forward(scope, producer, work, "answer.generate", {
     workspace_id: work.workspaceId, project_id: work.projectId,
     openwebui_user_id: userId, question: work.question,
-    prompt: `Answer using only the numbered evidence, with citations such as [1]. If the evidence is insufficient, say so.\n\nQuestion: ${work.question}\n\nEvidence:\n${evidence}`,
+    prompt,
     citations,
   });
 }

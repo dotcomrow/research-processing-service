@@ -1,6 +1,14 @@
+import { parseReviewEvidence, reviewProfile } from "./review-evidence.js";
+
 export function parseGeneratedJson(value: string): unknown {
   const trimmed = value.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
   return JSON.parse(trimmed) as unknown;
+}
+
+export function parseJsonExtraction(text: string, config: Record<string, unknown>, sourceText: string): unknown {
+  const value = parseGeneratedJson(text);
+  validateGeneratedJson(value, config.json_schema);
+  return config.profile === reviewProfile ? parseReviewEvidence(value, sourceText) : value;
 }
 
 function object(value: unknown): Record<string, unknown> {

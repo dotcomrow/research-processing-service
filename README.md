@@ -13,7 +13,7 @@ The initial worker:
 - extracts reusable concepts and source backlinks;
 - optionally stores Ollama embeddings;
 - updates daily concept metrics;
-- performs keyword evidence retrieval and generates cited answers.
+- retrieves evidence for focused questions and groups reviews for opportunity research.
 
 User-scoped generated questions and answers are persisted as OpenWebUI chats.
 The chat variables retain workspace/project correlation, model confidence, and
@@ -56,3 +56,14 @@ npm test
 npm run build
 kubectl apply --dry-run=client -f manifests/
 ```
+
+## Testing paid software opportunities
+
+1. Deploy the review-aware collector and processing worker, then the API and MFE. Create a new collection task with one review per record. Select **Review analysis** or send `{"enabled":true,"profile":"review-v1"}` as `queryDefinition.ai_extraction` to the API. The API supplies the prompt, schema and output format. Apple sources can pin a numeric string `track_id`.
+2. Check the processing run's `ai_extraction_status`. Only successful, tagged JSON that passes field validation and contains a quote from the body is used as review evidence. The worker stores the result in `artifact_analyses.result.custom_extraction` and projects validated fields into `evidence_items.provenance.review_v1`. It skips the second AI summary for this profile. Failed or missing analyses stay unclassified. Recollect historical reviews on a new connection, since a policy reevaluation does not run extraction.
+3. Ask “Which recurring software problems are people paying to solve? Rank three opportunities with evidence for and against each.” Both answer paths group all eligible records in the active project before choosing up to 12 examples. They exclude listings, retain the latest Apple review version and collapse identical content. The selector compares job keys, payment evidence, complaints and benefits. It reserves a second example where available for the top three jobs. Ordinary keyword questions use the existing evidence excerpts.
+4. In Result actions, preview a condition such as `{"path":["paymentEvidence"],"operator":"equals","value":"yes"}`. The other available fields are `paidFor`, `stance`, `problemKey`, `problem`, `workaround`, `outcome`, `reason` and `evidenceQuote`. The confidence score is separate from payment evidence.
+
+A quote check verifies text presence. Inspect the original when deciding whether the purchase is relevant. Job keys are generated independently and only identical keys are combined. Broad keys can combine several defects and synonyms can split related reports. Counts describe the collected sample and cannot establish unique buyers, demand for a proposed product or willingness to switch. Mixed reviews contribute to both problems and benefits. Older summaries can supply unclassified examples but do not contribute to purchase counts.
+
+Run `npm test` to exercise SQL against embedded PostgreSQL and verify tenant isolation, review edits, missing extractions, citation limits, feedback mapping, and both result-action channels. No external database or model is needed for these regression tests.
