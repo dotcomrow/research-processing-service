@@ -91,8 +91,14 @@ no retrieval, tools, chat history, cloud provider, or paid fallback. Each reques
 uses a JSON schema, record IDs and exact-quote checks. The quote check verifies
 presence, not the correctness of the interpretation. The selected input is
 bounded to 2,400 characters per record; missing/truncated evidence requires
-review. A malformed response is retried once and unsuccessful records remain
-explicitly failed with null output values. Only group valid AI labels. Model
+review. A malformed response envelope is retried once. Valid records survive
+a sibling with invalid ID, schema, or missing/ungrounded evidence. Before the
+stage advances, each semantic failure (including legacy failed checkpoint rows
+without error codes) is eligible for one single-record repair. Repair attempts
+are checkpointed and bounded by the existing call budget with capacity reserved
+for downstream AI stages. Remaining unsuccessful records remain explicitly
+failed with null outputs; all-null validated rows remain unlabeled. Live progress
+reports pending repair rows separately. Only group valid AI labels. Model
 availability and inference quality must be verified on the live cluster.
 
 Save the definition, then Run saved workflow (or schedule it). The worker
