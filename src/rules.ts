@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { config } from "./config.js";
 
 export type ResearchPolicyInput = {
@@ -135,20 +136,17 @@ function builtin(input: ResearchPolicyInput, reason: string, rules: ProjectPolic
   };
 }
 
-function findDecision(value: unknown): Record<string, unknown> | null {
-  if (Array.isArray(value)) {
-    for (const item of value) { const found = findDecision(item); if (found) return found; }
-    return null;
-  }
-  if (!value || typeof value !== "object") return null;
+function findDecisions(value: unknown): Record<string, unknown>[] {
+  if (Array.isArray(value)) return value.flatMap(findDecisions);
+  if (!value || typeof value !== "object") return [];
   const record = value as Record<string, unknown>;
-  if (typeof record.outcome === "string" && typeof record.ruleVersion === "string") return record;
-  for (const [key, item] of Object.entries(record)) {
-    if (key.endsWith("ResearchPolicyDecision") && item && typeof item === "object") return item as Record<string, unknown>;
-    const found = findDecision(item);
-    if (found) return found;
-  }
-  return null;
+  if (typeof record.outcome === "string" && typeof record.ruleVersion === "string") return [record];
+  return Object.entries(record).flatMap(([key, item]) => {
+    if (key === "com.dotcomrow.rules.research.ResearchPolicyDecision" && item && typeof item === "object" && !Array.isArray(item)) {
+      return [item as Record<string, unknown>];
+    }
+    return findDecisions(item);
+  });
 }
 
 function normalize(raw: Record<string, unknown>, input: ResearchPolicyInput): ResearchPolicyDecision {
@@ -174,6 +172,7 @@ function normalize(raw: Record<string, unknown>, input: ResearchPolicyInput): Re
 
 export async function evaluateResearchPolicy(input: ResearchPolicyInput, rules: ProjectPolicyRule[] = []): Promise<ResearchPolicyEvaluation> {
   if (!config.RESEARCH_RULES_ENABLED) return builtin(input, "rules-disabled", rules);
+  const requestId = randomUUID();
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), config.RESEARCH_RULES_TIMEOUT_MS);
   try {
@@ -184,7 +183,7 @@ export async function evaluateResearchPolicy(input: ResearchPolicyInput, rules: 
       body: JSON.stringify({
         lookup: config.RESEARCH_RULES_SESSION,
         commands: [
-          { insert: { object: { "com.dotcomrow.rules.research.ResearchPolicyRequest": input }, "out-identifier": "request" } },
+          { insert: { object: { "com.dotcomrow.rules.research.ResearchPolicyRequest": { ...input, requestId } }, "out-identifier": "request" } },
           ...rules.map((rule, index) => ({ insert: { object: { "com.dotcomrow.rules.research.ProjectPolicyRule": rule }, "out-identifier": `policy-rule-${index}` } })),
           { "fire-all-rules": {} },
           { "get-objects": { "out-identifier": "decisions", "object-filter": "com.dotcomrow.rules.research.ResearchPolicyDecision" } }
@@ -192,9 +191,17 @@ export async function evaluateResearchPolicy(input: ResearchPolicyInput, rules: 
       })
     });
     if (!response.ok) throw new Error(`KIE research policy returned HTTP ${response.status}`);
-    const payload: unknown = await response.json();
-    const raw = findDecision(payload);
-    if (!raw) throw new Error("KIE research policy returned no decision");
+    const payload = await response.json() as { type?: unknown; result?: unknown } | null;
+    if (payload?.type !== undefined && payload.type !== "SUCCESS") throw new Error("KIE research policy reported failure");
+    const decisions = findDecisions(payload?.result);
+    const [raw] = decisions;
+    if (!raw || decisions.length !== 1) throw new Error("KIE research policy did not return exactly one decision");
+    if (raw.requestId !== requestId || raw.decisionPoint !== input.decisionPoint) {
+      throw new Error("KIE research policy decision did not match this request");
+    }
+    if (typeof raw.outcome !== "string" || !raw.outcome.trim() || typeof raw.ruleVersion !== "string" || !raw.ruleVersion.trim()) {
+      throw new Error("KIE research policy returned an invalid decision");
+    }
     return { provider: "drools", decision: normalize(raw, input) };
   } catch (error) {
     const message = error instanceof Error ? error.message : "KIE research policy request failed";
