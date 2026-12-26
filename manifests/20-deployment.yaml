@@ -20,7 +20,7 @@ spec:
       annotations:
         linkerd.io/inject: "enabled"
         config.linkerd.io/skip-outbound-ports: "22"
-        platform.suncoast.systems/image-revision: "74c93680f9958cca5a9aeac7da30a3aa2fb83611"
+        platform.suncoast.systems/image-revision: "4302ca9f205f41c7ebe55ca84a862484797484fa"
     spec:
       serviceAccountName: research-processing-service
       securityContext:
@@ -30,7 +30,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: service
-          image: ghcr.io/dotcomrow/research-processing-service:latest
+          image: ghcr.io/dotcomrow/research-processing-service@sha256:493cf4a52aae2fd2731acdfbaf862d09e2440cf7963298d5981212b313fa2566
           imagePullPolicy: Always
           ports: [{ name: health, containerPort: 8080 }, { name: preview-cleanup, containerPort: 8081 }]
           envFrom:
