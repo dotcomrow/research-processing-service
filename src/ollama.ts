@@ -22,3 +22,16 @@ export async function embed(input: string): Promise<number[] | null> {
     return null;
   }
 }
+
+// Dataset workflows use the internal server directly, with no retrieval, tools,
+// conversation history, paid model fallback, or caller-supplied endpoint.
+export async function inferDataset(body:Record<string,unknown>):Promise<unknown>{
+  const endpoint=new URL(config.OLLAMA_BASE_URL);
+  if(endpoint.hostname!=="ollama.ollama.svc.cluster.local"&&endpoint.hostname!=="ollama.ollama.svc"&&endpoint.hostname!=="ollama"){
+    throw new Error("dataset_ai_requires_internal_ollama");
+  }
+  const response=await fetch(new URL("/api/chat",endpoint),{method:"POST",headers:{"content-type":"application/json"},
+    body:JSON.stringify(body),signal:AbortSignal.timeout(Math.min(config.OLLAMA_TIMEOUT_MS,180_000)),redirect:"error"});
+  if(!response.ok)throw new Error("dataset_ai_request_failed");
+  return response.json();
+}

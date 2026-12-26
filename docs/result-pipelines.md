@@ -74,3 +74,41 @@ connections. A delivered API response must become a new typed dataset, never an
 untrusted destination or executable rule. Preserve owner/channel authorization,
 permissions rechecks, budgets, idempotency keys, error handling and independent
 delivery attempts. No MFE registry or release-channel changes are required.
+
+### Local AI processing in recursive dataset workflows
+
+A stage can optionally enrich every matching record using an allowlisted local
+model and a configurable instruction, selected field paths, batch size (1–8),
+and up to six typed nullable output fields (enum, text, number, boolean).
+AI outputs appear at `ai.<stage-id>.values.<field>`; the evidence quote, model,
+truncation flag and success/failure status remain attached to the record.
+A subsequent stage can filter those outputs and group them with SQL or run an
+independent classifier. Use the local review analysis template as a starting
+point, then adjust rules to the project.
+
+AI calls go directly to the already authorized internal Ollama service, with
+no retrieval, tools, chat history, cloud provider, or paid fallback. Each request
+uses a JSON schema, record IDs and exact-quote checks. The quote check verifies
+presence, not the correctness of the interpretation. The selected input is
+bounded to 2,400 characters per record; missing/truncated evidence requires
+review. A malformed response is retried once and unsuccessful records remain
+explicitly failed with null output values. Only group valid AI labels. Model
+availability and inference quality must be verified on the live cluster.
+
+Save the definition, then Run saved workflow (or schedule it). The worker
+checkpoints a scoped input snapshot and progress after each batch, using an
+expiring lease and rechecking membership before saving results. A failed
+worker can resume without restarting the entire run; a replayed local call
+does not create an external side effect. There is a 600-call, 24-hour and
+30 MiB checkpoint budget per run with a 2,000-record input cap. Only the latest
+run state is retained; stage results can be inspected in pages, and the
+existing storage accounting includes the workflow row. No external outputs
+are delivered by this runner. Pure SQL previews remain synchronous.
+
+Deployment: apply migration 027 before rolling processing; then deploy the
+GraphQL protected-operation routes and promote the MFE through the existing
+production registry workflow. No OpenWebUI settings or registry changes
+are required. Compare Qwen's outputs with independently adjudicated ChatGPT
+labels on the same review IDs; use status coverage, stance/issue agreement,
+payment precision and evidence correctness plus SQL recurrence counts. Do
+not report synthetic transport tests as a live model benchmark.
