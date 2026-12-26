@@ -30,8 +30,16 @@ export async function inferDataset(body:Record<string,unknown>):Promise<unknown>
   if(endpoint.hostname!=="ollama.ollama.svc.cluster.local"&&endpoint.hostname!=="ollama.ollama.svc"&&endpoint.hostname!=="ollama"){
     throw new Error("dataset_ai_requires_internal_ollama");
   }
-  const response=await fetch(new URL("/api/chat",endpoint),{method:"POST",headers:{"content-type":"application/json"},
-    body:JSON.stringify(body),signal:AbortSignal.timeout(Math.min(config.OLLAMA_TIMEOUT_MS,180_000)),redirect:"error"});
-  if(!response.ok)throw new Error("dataset_ai_request_failed");
-  return response.json();
+  const signal=AbortSignal.timeout(Math.min(config.OLLAMA_TIMEOUT_MS,180_000));
+  let response:Response;
+  try{
+    response=await fetch(new URL("/api/chat",endpoint),{method:"POST",headers:{"content-type":"application/json"},
+      body:JSON.stringify(body),signal,redirect:"error"});
+  }catch{
+    // Do not propagate a URL, provider response, review input, or credentials.
+    throw new Error(signal.aborted?"dataset_ai_timeout":"dataset_ai_transport");
+  }
+  if(!response.ok)throw new Error(`dataset_ai_http_${response.status}`);
+  try{return await response.json();}
+  catch{throw new Error(signal.aborted?"dataset_ai_timeout":"dataset_ai_invalid_provider_json");}
 }
