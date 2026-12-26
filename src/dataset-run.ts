@@ -7,7 +7,8 @@ import { inferDataset } from "./ollama.js";
 import { pool, withWorkspace } from "./db.js";
 import { lockSignalWorkspaceAccess, WorkspaceUnavailable, type SignalReleaseChannel } from "./signal-answer.js";
 
-type Summary=Awaited<ReturnType<typeof finishDatasetStage>>["summary"];
+type AiMetrics={initialCalls:number;repairCalls:number;repairRows:number;modelElapsedMs:number};
+type Summary=Awaited<ReturnType<typeof finishDatasetStage>>["summary"]&{aiMetrics?:AiMetrics};
 type BatchError={stageId:string;code:string;offset:number;attempt:number;elapsedMs:number};
 // Only allowlisted codes cross the progress/log boundary. Unexpected errors
 // may contain provider bodies or source text; never expose their messages.
@@ -16,7 +17,7 @@ export function datasetFailureCode(error:unknown):string{
   if(error instanceof SyntaxError)return "dataset_ai_invalid_json";
   if(error instanceof Error){
     if(["dataset_ai_requires_internal_ollama","dataset_ai_timeout","dataset_ai_transport","dataset_ai_invalid_provider_json",
-      "batch_limit","missing_input","incomplete_response","record_id_mismatch","missing_evidence","ungrounded_quote"].includes(error.message))return error.message;
+      "batch_limit","missing_input","incomplete_response","record_id_mismatch","missing_evidence","ungrounded_quote","invalid_span","inconsistent_labels","missing_classification","ai_call_budget_exhausted","dataset_run_deadline"].includes(error.message))return error.message;
     if(/^dataset_ai_http_[1-5][0-9]{2}$/.test(error.message))return error.message;
   }
   return "dataset_ai_unknown";
@@ -24,10 +25,12 @@ export function datasetFailureCode(error:unknown):string{
 export type RunState={
   runId:string; startedAt:string; stageIndex:number; offset:number; attempt:number; calls:number;
   datasets:Record<string,Row[]>; working:Row[]|null; summaries:Summary[]; truncated:boolean;
-  lastBatchError?:BatchError;lastBatchElapsedMs?:number;
+  lastBatchError?:BatchError;lastBatchElapsedMs?:number;stageMetrics?:AiMetrics;
 };
 const maxBytes=30*1024*1024;
 const maxCalls=600;
+const callLimit=(d:DatasetDefinition)=>d.maxAiCalls??maxCalls;
+function metrics(s:RunState):AiMetrics{return s.stageMetrics??=( {initialCalls:0,repairCalls:0,repairRows:0,modelElapsedMs:0} );}
 export function initializeRun(dataset:Row[],truncated:boolean):RunState{
   return {runId:randomUUID(),startedAt:new Date().toISOString(),stageIndex:0,offset:0,attempt:0,calls:0,
     datasets:{project:dataset},working:null,summaries:[],truncated};
@@ -35,7 +38,8 @@ export function initializeRun(dataset:Row[],truncated:boolean):RunState{
 export function summarizeRun(s:RunState){
   const source=s.datasets.project!;
   return {inputCount:source.length,analyzedCount:source.filter(r=>r.analyzed===true).length,truncated:s.truncated,
-    stages:s.summaries,calls:s.calls,runId:s.runId,startedAt:s.startedAt};
+    stages:s.summaries,calls:s.calls,runId:s.runId,startedAt:s.startedAt,
+    completedAt:new Date().toISOString(),durationMs:Math.max(0,Date.now()-Date.parse(s.startedAt))};
 }
 function stageResult(row:Row,stageId:string){
   const ai=row.ai;
@@ -49,7 +53,7 @@ function stageResult(row:Row,stageId:string){
 function repairable(row:Row,stageId:string){
   const r=stageResult(row,stageId);
   return r?.status==="failed"&&r.repairAttempted!==true&&
-    (r.failureCode===undefined||["record_id_mismatch","dataset_ai_schema","dataset_ai_invalid_json","missing_evidence","ungrounded_quote","incomplete_response"].includes(String(r.failureCode)));
+    (r.failureCode===undefined||["record_id_mismatch","dataset_ai_schema","dataset_ai_invalid_json","missing_evidence","ungrounded_quote","incomplete_response","invalid_span","inconsistent_labels","missing_classification"].includes(String(r.failureCode)));
 }
 function futureCallReserve(s:RunState,d:DatasetDefinition){
   // Every stage can only retain or group earlier rows, so project size is an
@@ -74,8 +78,10 @@ export function progress(s:RunState,d:DatasetDefinition){
   }
   return {runId:s.runId,stageIndex:s.stageIndex,stageCount:d.stages.length,stageName:stage?.name??null,
     processed:s.offset,total,calls:s.calls,inputCount:s.datasets.project!.length,
-    ...(stage?.ai?{...counts,attempt:s.attempt,repairPending:(s.working??[]).slice(0,s.offset).filter(r=>repairable(r,stage.id)).length,
-      lastBatchElapsedMs:s.lastBatchElapsedMs,lastBatchError:s.lastBatchError}:{} )};
+    ...(stage?.ai?{...counts,attempt:s.attempt,repairPending:s.calls<callLimit(d)-futureCallReserve(s,d)?Math.min(
+      (s.working??[]).slice(0,s.offset).filter(r=>repairable(r,stage.id)).length,
+      Math.max(0,(stage.ai.repairLimit??2000)-(s.working??[]).filter(r=>stageResult(r,stage.id)?.repairAttempted===true).length)):0,
+      lastBatchElapsedMs:s.lastBatchElapsedMs,lastBatchError:s.lastBatchError,aiMetrics:s.stageMetrics}:{} )};
 }
 /** Advance at most one bounded remote request, or one SQL stage. Retry a bad batch once;
  * retain failed rows explicitly instead of inventing or silently dropping results. */
@@ -85,9 +91,9 @@ export async function stepDatasetRun(client:Pick<PoolClient,"query">,d:DatasetDe
   const input=s.datasets[stage.input]!;
   if(!s.working)s.working=filterDataset(stage,input);
   if(stage.ai&&s.offset<s.working.length){
-    if(s.calls>=maxCalls)throw new Error("ai_call_budget_exhausted");
+    if(s.calls>=callLimit(d))throw new Error("ai_call_budget_exhausted");
     const batch=s.working.slice(s.offset,s.offset+stage.ai.batchSize);
-    s.calls++; // bounded including retry attempts
+    s.calls++;metrics(s).initialCalls++; // bounded including retry attempts
     const started=Date.now();
     try{
       const results=await inferDatasetBatchPartial(batch,stage.id,stage.ai,infer);
@@ -109,36 +115,46 @@ export async function stepDatasetRun(client:Pick<PoolClient,"query">,d:DatasetDe
         s.offset+=batch.length;s.attempt=0;
       }
     }
-    s.lastBatchElapsedMs=Date.now()-started;
+    s.lastBatchElapsedMs=Date.now()-started;metrics(s).modelElapsedMs+=s.lastBatchElapsedMs;
     return s;
   }
-  // Repair only invalid rows once, individually, before descendants consume this
-  // stage. The row marker and call count are checkpointed atomically; old failed
-  // rows are recoverable without repeating valid rows or rebuilding the dataset.
-  if(stage.ai&&s.calls<maxCalls-futureCallReserve(s,d)){
-    const i=s.working.findIndex(r=>repairable(r,stage.id));
-    if(i>=0){
-      const started=Date.now();s.calls++;
-      const row=s.working[i]!;
-      let failure:string|undefined;
+  // Repair only invalid rows once before downstream stages consume the output.
+  // Span profiles use a smaller configurable batch and failure-specific instructions.
+  // The state, attempted row markers and counters are committed together.
+  if(stage.ai&&s.calls<callLimit(d)-futureCallReserve(s,d)){
+    const ai=stage.ai;
+    const alreadyRepaired=s.working.filter(r=>stageResult(r,stage.id)?.repairAttempted===true).length;
+    const repairRemaining=Math.max(0,(ai.repairLimit??2000)-alreadyRepaired);
+    const indices=s.working.flatMap((r,i)=>repairable(r,stage.id)?[i]:[])
+      .slice(0,Math.min(repairRemaining,ai.repairBatchSize??1));
+    if(indices.length){
+      const started=Date.now();s.calls++;metrics(s).repairCalls++;metrics(s).repairRows+=indices.length;
+      const rows=indices.map(i=>s.working![i]!);
+      let results:Awaited<ReturnType<typeof inferDatasetBatchPartial>>|undefined;
+      let batchFailure:string|undefined;
       try{
-        const [result]=await inferDatasetBatchPartial([row],stage.id,stage.ai,infer);
-        if(!result)throw new Error("record_id_mismatch");
-        failure=result.failure;
-        if(!failure)s.working[i]=result.row;
-      }catch(error){failure=datasetFailureCode(error);}
-      if(failure){
-        s.working[i]=failedDatasetBatch([row],stage.id,stage.ai,failure,true)[0]!;
-        s.lastBatchError={stageId:stage.id,code:failure,offset:i,attempt:1,elapsedMs:Date.now()-started};
-        console.warn("[signal-dataset-runs] local AI row repair failed",{runId:s.runId,model:stage.ai.model,...s.lastBatchError});
+        const reasons=rows.map(r=>String(stageResult(r,stage.id)?.failureCode??"record_id_mismatch"));
+        results=await inferDatasetBatchPartial(rows,stage.id,ai,infer,ai.evidenceMode==="span"?reasons:undefined);
+      }catch(error){batchFailure=datasetFailureCode(error);}
+      for(const [j,i] of indices.entries()){
+        const result=results?.[j];
+        const failure=batchFailure??result?.failure??(!result?"record_id_mismatch":undefined);
+        if(failure){
+          s.working[i]=failedDatasetBatch([rows[j]!],stage.id,ai,failure,true)[0]!;
+          s.lastBatchError={stageId:stage.id,code:failure,offset:i,attempt:1,elapsedMs:Date.now()-started};
+        }else{
+          const repaired=result!.row;
+          const a=repaired.ai as Record<string,Row>;
+          s.working[i]={...repaired,ai:{...a,[stage.id]:{...a[stage.id],repairAttempted:true}}};
+        }
       }
-      s.lastBatchElapsedMs=Date.now()-started;
+      s.lastBatchElapsedMs=Date.now()-started;metrics(s).modelElapsedMs+=s.lastBatchElapsedMs;
       return s;
     }
   }
   const {output,summary}=await finishDatasetStage(client,stage,input.length,s.working);
-  s.datasets[stage.id]=output;s.summaries.push(summary);
-  s.stageIndex++;s.offset=0;s.attempt=0;s.working=null;s.lastBatchError=undefined;s.lastBatchElapsedMs=undefined;
+  s.datasets[stage.id]=output;s.summaries.push({...summary,...(stage.ai?{aiMetrics:metrics(s)}:{})});
+  s.stageIndex++;s.offset=0;s.attempt=0;s.working=null;s.lastBatchError=undefined;s.lastBatchElapsedMs=undefined;s.stageMetrics=undefined;
   return s;
 }
 type Key={id:string;workspaceId:string;channel:SignalReleaseChannel};
@@ -205,14 +221,14 @@ export async function advanceDatasetRuns(channel:SignalReleaseChannel){
     let c:Claim|undefined;
     try{
       c=await claim(k);if(!c)continue;
-      if(Date.now()-Date.parse(c.state.startedAt)>24*60*60*1000)throw new Error("dataset_run_deadline");
+      if(Date.now()-Date.parse(c.state.startedAt)>(datasetDefinition.parse(c.definition).maxRunMinutes??1440)*60*1000)throw new Error("dataset_run_deadline");
       // The only remote operation is inference. SQL grouping uses the pool on
       // bound JSON, never reads tenant data and holds no workspace transaction.
       const state=await stepDatasetRun(pool,datasetDefinition.parse(c.definition),c.state,inferDataset);
       await complete(k,c,state,null);
-    }catch{
+    }catch(error){
       console.warn("[signal-dataset-runs] run failed",{workflowId:id});
-      if(c)await complete(k,c,c.state,"dataset_run_failed");
+      if(c){const code=datasetFailureCode(error);await complete(k,c,c.state,["ai_call_budget_exhausted","dataset_run_deadline"].includes(code)?code:"dataset_run_failed");}
       else await withWorkspace(workspaceId,client=>client.query(
         `UPDATE research.dataset_workflows SET run_status='failed',run_requested=false,last_error='dataset_initialization_failed',
         next_run_at=CASE WHEN schedule='manual' THEN NULL ELSE now()+interval '1 hour' END
