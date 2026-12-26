@@ -72,6 +72,6 @@ export async function inferDatasetBatch(rows:DatasetRow[],stageId:string,d:AiDef
     return attach(rows[i]!,stageId,{status:"succeeded",model:d.model,values:v.values,evidenceQuote:v.evidenceQuote,inputTruncated:r.truncated});
   });
 }
-export function failedDatasetBatch(rows:DatasetRow[],stageId:string,d:AiDefinition):DatasetRow[]{
-  return rows.map(row=>attach(row,stageId,{status:"failed",model:d.model,values:Object.fromEntries(d.fields.map(f=>[f.name,null])),evidenceQuote:null}));
+export function failedDatasetBatch(rows:DatasetRow[],stageId:string,d:AiDefinition,failureCode?:string):DatasetRow[]{
+  return rows.map(row=>attach(row,stageId,{status:"failed",model:d.model,values:Object.fromEntries(d.fields.map(f=>[f.name,null])),evidenceQuote:null,...(failureCode?{failureCode}:{})}));
 }
