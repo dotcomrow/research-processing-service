@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { PoolClient } from "pg";
 import { datasetDefinition, filterDataset, finishDatasetStage, loadProjectDataset, type DatasetDefinition, type Row } from "./dataset-workflow.js";
-import { failedDatasetBatch, inferDatasetBatch, type Infer } from "./dataset-ai.js";
+import { failedDatasetBatch, inferDatasetBatchPartial, type Infer } from "./dataset-ai.js";
 import { inferDataset } from "./ollama.js";
 import { pool, withWorkspace } from "./db.js";
 import { lockSignalWorkspaceAccess, WorkspaceUnavailable, type SignalReleaseChannel } from "./signal-answer.js";
@@ -37,16 +37,33 @@ export function summarizeRun(s:RunState){
   return {inputCount:source.length,analyzedCount:source.filter(r=>r.analyzed===true).length,truncated:s.truncated,
     stages:s.summaries,calls:s.calls,runId:s.runId,startedAt:s.startedAt};
 }
+function stageResult(row:Row,stageId:string){
+  const ai=row.ai;
+  if(!ai||typeof ai!=="object"||Array.isArray(ai))return;
+  const result=ai[stageId];
+  if(!result||typeof result!=="object"||Array.isArray(result))return;
+  return result;
+}
+// Only semantic failures merit a one-row repair. Old checkpoints lack failureCode;
+// allow those records one repair as well, but never retry a completed repair.
+function repairable(row:Row,stageId:string){
+  const r=stageResult(row,stageId);
+  return r?.status==="failed"&&r.repairAttempted!==true&&
+    (r.failureCode===undefined||["record_id_mismatch","dataset_ai_schema","dataset_ai_invalid_json","missing_evidence","ungrounded_quote","incomplete_response"].includes(String(r.failureCode)));
+}
+function futureCallReserve(s:RunState,d:DatasetDefinition){
+  // Every stage can only retain or group earlier rows, so project size is an
+  // upper bound. Reserve both initial attempts and their single batch retry.
+  return d.stages.slice(s.stageIndex+1).reduce((n,stage)=>n+(stage.ai?2*Math.ceil(s.datasets.project!.length/stage.ai.batchSize):0),0);
+}
 export function progress(s:RunState,d:DatasetDefinition){
   const stage=d.stages[s.stageIndex];
   const total=stage?(s.working?.length??filterDataset(stage,s.datasets[stage.input]!).length):0;
   const counts={aiSucceeded:0,aiFailed:0,aiUnlabeled:0};
   if(stage?.ai){
     for(const row of (s.working??[]).slice(0,s.offset)){
-      const ai=row.ai;
-      if(!ai||typeof ai!=="object"||Array.isArray(ai))continue;
-      const result=ai[stage.id];
-      if(!result||typeof result!=="object"||Array.isArray(result))continue;
+      const result=stageResult(row,stage.id);
+      if(!result)continue;
       if(result.status==="failed")counts.aiFailed++;
       else if(result.status==="succeeded"){
         counts.aiSucceeded++;
@@ -57,7 +74,8 @@ export function progress(s:RunState,d:DatasetDefinition){
   }
   return {runId:s.runId,stageIndex:s.stageIndex,stageCount:d.stages.length,stageName:stage?.name??null,
     processed:s.offset,total,calls:s.calls,inputCount:s.datasets.project!.length,
-    ...(stage?.ai?{...counts,attempt:s.attempt,lastBatchElapsedMs:s.lastBatchElapsedMs,lastBatchError:s.lastBatchError}:{} )};
+    ...(stage?.ai?{...counts,attempt:s.attempt,repairPending:(s.working??[]).slice(0,s.offset).filter(r=>repairable(r,stage.id)).length,
+      lastBatchElapsedMs:s.lastBatchElapsedMs,lastBatchError:s.lastBatchError}:{} )};
 }
 /** Advance at most one bounded remote request, or one SQL stage. Retry a bad batch once;
  * retain failed rows explicitly instead of inventing or silently dropping results. */
@@ -72,8 +90,14 @@ export async function stepDatasetRun(client:Pick<PoolClient,"query">,d:DatasetDe
     s.calls++; // bounded including retry attempts
     const started=Date.now();
     try{
-      const values=await inferDatasetBatch(batch,stage.id,stage.ai,infer);
-      s.working.splice(s.offset,batch.length,...values);
+      const results=await inferDatasetBatchPartial(batch,stage.id,stage.ai,infer);
+      const failed=results.find(r=>r.failure);
+      if(failed){
+        s.lastBatchError={stageId:stage.id,code:failed.failure!,offset:s.offset,attempt:s.attempt+1,elapsedMs:Date.now()-started};
+        console.warn("[signal-dataset-runs] local AI batch had invalid rows",{runId:s.runId,model:stage.ai.model,...s.lastBatchError,
+          failedRows:results.filter(r=>r.failure).length});
+      }
+      s.working.splice(s.offset,batch.length,...results.map(r=>r.row));
       s.offset+=batch.length;s.attempt=0;
     }catch(error){
       const code=datasetFailureCode(error);
@@ -87,6 +111,30 @@ export async function stepDatasetRun(client:Pick<PoolClient,"query">,d:DatasetDe
     }
     s.lastBatchElapsedMs=Date.now()-started;
     return s;
+  }
+  // Repair only invalid rows once, individually, before descendants consume this
+  // stage. The row marker and call count are checkpointed atomically; old failed
+  // rows are recoverable without repeating valid rows or rebuilding the dataset.
+  if(stage.ai&&s.calls<maxCalls-futureCallReserve(s,d)){
+    const i=s.working.findIndex(r=>repairable(r,stage.id));
+    if(i>=0){
+      const started=Date.now();s.calls++;
+      const row=s.working[i]!;
+      let failure:string|undefined;
+      try{
+        const [result]=await inferDatasetBatchPartial([row],stage.id,stage.ai,infer);
+        if(!result)throw new Error("record_id_mismatch");
+        failure=result.failure;
+        if(!failure)s.working[i]=result.row;
+      }catch(error){failure=datasetFailureCode(error);}
+      if(failure){
+        s.working[i]=failedDatasetBatch([row],stage.id,stage.ai,failure,true)[0]!;
+        s.lastBatchError={stageId:stage.id,code:failure,offset:i,attempt:1,elapsedMs:Date.now()-started};
+        console.warn("[signal-dataset-runs] local AI row repair failed",{runId:s.runId,model:stage.ai.model,...s.lastBatchError});
+      }
+      s.lastBatchElapsedMs=Date.now()-started;
+      return s;
+    }
   }
   const {output,summary}=await finishDatasetStage(client,stage,input.length,s.working);
   s.datasets[stage.id]=output;s.summaries.push(summary);

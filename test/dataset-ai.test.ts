@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PGlite } from "@electric-sql/pglite";
-import { aiDefinition, inferDatasetBatch, type Infer } from "../src/dataset-ai.js";
+import { aiDefinition, inferDatasetBatch, inferDatasetBatchPartial, failedDatasetBatch, type Infer } from "../src/dataset-ai.js";
 import { datasetDefinition, type Row } from "../src/dataset-workflow.js";
 process.env.DB_HOST ??= "localhost";
 process.env.DB_USER ??= "fixture";
@@ -102,6 +102,61 @@ test("live progress separates validated, unknown and failed records, and exposes
   assert.equal(datasetFailureCode(Error("dataset_ai_http_503")),"dataset_ai_http_503");
   assert.equal(datasetFailureCode(Error("dataset_ai_http_503 secret")),"dataset_ai_unknown");
   assert.equal(datasetFailureCode(new SyntaxError("sensitive JSON")),"dataset_ai_invalid_json");
+});
+test("invalid evidence is isolated to the affected records; correct siblings survive",async()=>{
+  const rows:Row[]=[{id:"a",text:"Cannot sign in"},{id:"b",text:"Works well"},{id:"c",text:"Cannot see shifts"},{id:"d",text:"Works well today"}];
+  const results=await inferDatasetBatchPartial(rows,"classify",ai,async body=>{
+    const reply=mock(body);const parsed=JSON.parse(reply.message.content);
+    parsed.records[1].evidenceQuote=null;
+    parsed.records[2].evidenceQuote="invented quote";
+    reply.message.content=JSON.stringify(parsed);return reply;
+  });
+  assert.deepEqual(results.map(r=>r.failure),[undefined,"missing_evidence","ungrounded_quote",undefined]);
+  assert.deepEqual(results.map(r=>(r.row.ai as any).classify.status),["succeeded","failed","failed","succeeded"]);
+  assert.equal((results[1]!.row.ai as any).classify.values.stance,null);
+  assert.deepEqual(results.map(r=>r.row.id),rows.map(r=>r.id));
+});
+test("partial and legacy failed rows are repaired individually from durable state before downstream stages",async()=>{
+  const d=datasetDefinition.parse({version:1,stages:[
+    {id:"classify",name:"Classify",input:"project",rules:{match:"all",conditions:[]},groupBy:[],outputs:[],ai},
+    {id:"downstream",name:"Downstream",input:"classify",rules:{match:"all",conditions:[]},groupBy:[],outputs:[]},
+  ]});
+  const rows:Row[]=[{id:"a",text:"Cannot sign in"},{id:"b",text:"Works well"},{id:"c",text:"Cannot see shifts"}];
+  let state=initializeRun(rows,false);const client={} as Parameters<typeof stepDatasetRun>[0];
+  // Simulate a pre-PR checkpoint with one failed row and one valid row.
+  const valid=await inferDatasetBatch([rows[0]!],"classify",ai,async body=>mock(body));
+  state.working=[valid[0]!,...failedDatasetBatch([rows[1]!],"classify",ai),rows[2]!];state.offset=2;state.calls=2;
+  const requested:string[][]=[];
+  const infer:Infer=async body=>{
+    const msg=(body.messages as {content:string}[])[1]!;
+    const records=JSON.parse(msg.content).records as {input:{text:string}}[];
+    requested.push(records.map(r=>r.input.text));
+    const reply=mock(body);
+    if(requested.length===1){const parsed=JSON.parse(reply.message.content);parsed.records[0].evidenceQuote=null;reply.message.content=JSON.stringify(parsed);}
+    return reply;
+  };
+  const originalId=state.runId;
+  state=JSON.parse(JSON.stringify(await stepDatasetRun(client,d,state,infer)));
+  assert.equal(progress(state,d).aiFailed,2);assert.equal(progress(state,d).aiSucceeded,1);
+  assert.equal(progress(state,d).repairPending,2);assert.equal(state.offset,3);
+  while(state.stageIndex<d.stages.length)state=JSON.parse(JSON.stringify(await stepDatasetRun(client,d,state,infer)));
+  assert.deepEqual(requested,[["Cannot see shifts"],["Works well"],["Cannot see shifts"]]);
+  assert.equal(state.runId,originalId);assert.equal(state.summaries[0]!.aiSucceeded,3);assert.equal(state.summaries[0]!.aiFailed,0);
+  assert.deepEqual(state.datasets.downstream!.map(r=>r.id),rows.map(r=>r.id));
+});
+test("a failed single-row repair is terminal and does not consume downstream reserved calls",async()=>{
+  const d=datasetDefinition.parse({version:1,stages:[{id:"classify",name:"Classify",input:"project",rules:{match:"all",conditions:[]},groupBy:[],outputs:[],ai}]});
+  const client={} as Parameters<typeof stepDatasetRun>[0];let state=initializeRun([{id:"a",text:"Cannot sign in"}],false);
+  let calls=0;
+  const infer:Infer=async body=>{calls++;const reply=mock(body);const parsed=JSON.parse(reply.message.content);parsed.records[0].evidenceQuote=null;reply.message.content=JSON.stringify(parsed);return reply;};
+  while(state.stageIndex<d.stages.length)state=JSON.parse(JSON.stringify(await stepDatasetRun(client,d,state,infer)));
+  assert.equal(calls,2);assert.equal(state.summaries[0]!.aiFailed,1);
+  assert.equal((state.datasets.classify![0]!.ai as any).classify.repairAttempted,true);
+  assert.equal((state.datasets.classify![0]!.ai as any).classify.values.stance,null);
+  const future=datasetDefinition.parse({version:1,stages:[d.stages[0],{...d.stages[0],id:"verify",input:"classify"}]});
+  state=initializeRun([{id:"a",text:"Cannot sign in"}],false);state.working=failedDatasetBatch(state.datasets.project!,"classify",ai,"missing_evidence");state.offset=1;state.calls=598;
+  state=await stepDatasetRun(client,future,state,async()=>{throw Error("must not use the reserved budget");});
+  assert.equal(state.stageIndex,1);assert.equal(state.calls,598);
 });
 test("queued workflow requires current revision and paged results stay owner/project/channel scoped",async t=>{
   const db=new PGlite();t.after(()=>db.close());
