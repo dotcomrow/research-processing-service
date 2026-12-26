@@ -1,0 +1,136 @@
+import { randomUUID } from "node:crypto";
+import type { PoolClient } from "pg";
+import { datasetDefinition, filterDataset, finishDatasetStage, loadProjectDataset, type DatasetDefinition, type Row } from "./dataset-workflow.js";
+import { failedDatasetBatch, inferDatasetBatch, type Infer } from "./dataset-ai.js";
+import { inferDataset } from "./ollama.js";
+import { pool, withWorkspace } from "./db.js";
+import { lockSignalWorkspaceAccess, WorkspaceUnavailable, type SignalReleaseChannel } from "./signal-answer.js";
+
+type Summary=Awaited<ReturnType<typeof finishDatasetStage>>["summary"];
+export type RunState={
+  runId:string; startedAt:string; stageIndex:number; offset:number; attempt:number; calls:number;
+  datasets:Record<string,Row[]>; working:Row[]|null; summaries:Summary[]; truncated:boolean;
+};
+const maxBytes=30*1024*1024;
+const maxCalls=600;
+export function initializeRun(dataset:Row[],truncated:boolean):RunState{
+  return {runId:randomUUID(),startedAt:new Date().toISOString(),stageIndex:0,offset:0,attempt:0,calls:0,
+    datasets:{project:dataset},working:null,summaries:[],truncated};
+}
+export function summarizeRun(s:RunState){
+  const source=s.datasets.project!;
+  return {inputCount:source.length,analyzedCount:source.filter(r=>r.analyzed===true).length,truncated:s.truncated,
+    stages:s.summaries,calls:s.calls,runId:s.runId,startedAt:s.startedAt};
+}
+export function progress(s:RunState,d:DatasetDefinition){
+  const stage=d.stages[s.stageIndex];
+  return {runId:s.runId,stageIndex:s.stageIndex,stageCount:d.stages.length,stageName:stage?.name??null,
+    processed:s.offset,total:s.working?.length??0,calls:s.calls,inputCount:s.datasets.project!.length};
+}
+/** Advance at most one bounded remote request, or one SQL stage. Retry a bad batch once;
+ * retain failed rows explicitly instead of inventing or silently dropping results. */
+export async function stepDatasetRun(client:Pick<PoolClient,"query">,d:DatasetDefinition,s:RunState,infer:Infer):Promise<RunState>{
+  const stage=d.stages[s.stageIndex];
+  if(!stage)return s;
+  const input=s.datasets[stage.input]!;
+  if(!s.working)s.working=filterDataset(stage,input);
+  if(stage.ai&&s.offset<s.working.length){
+    if(s.calls>=maxCalls)throw new Error("ai_call_budget_exhausted");
+    const batch=s.working.slice(s.offset,s.offset+stage.ai.batchSize);
+    s.calls++; // bounded including retry attempts
+    try{
+      const values=await inferDatasetBatch(batch,stage.id,stage.ai,infer);
+      s.working.splice(s.offset,batch.length,...values);
+      s.offset+=batch.length;s.attempt=0;
+    }catch{
+      if(s.attempt===0)s.attempt=1;
+      else {
+        s.working.splice(s.offset,batch.length,...failedDatasetBatch(batch,stage.id,stage.ai));
+        s.offset+=batch.length;s.attempt=0;
+      }
+    }
+    return s;
+  }
+  const {output,summary}=await finishDatasetStage(client,stage,input.length,s.working);
+  s.datasets[stage.id]=output;s.summaries.push(summary);
+  s.stageIndex++;s.offset=0;s.attempt=0;s.working=null;
+  return s;
+}
+type Key={id:string;workspaceId:string;channel:SignalReleaseChannel};
+type Claim={definition:unknown;state:RunState;lease:string;principal:string;revision:number};
+async function claim(k:Key):Promise<Claim|undefined>{
+  return withWorkspace(k.workspaceId,async client=>{
+    const {rows:[owner]}=await client.query<{principal_id:string}>(
+      "SELECT principal_id FROM research.dataset_workflows WHERE id=$1 AND workspace_id=$2 AND release_channel=$3",[k.id,k.workspaceId,k.channel]);
+    if(!owner)return;
+    try{await lockSignalWorkspaceAccess(client,k.channel,k.workspaceId,owner.principal_id);}
+    catch(e){
+      if(!(e instanceof WorkspaceUnavailable))throw e;
+      await client.query("UPDATE research.dataset_workflows SET run_status='failed',run_state=NULL,run_progress=NULL,run_requested=false,run_lease=NULL,run_lease_until=NULL,schedule='manual',next_run_at=NULL,last_error='workspace_unavailable' WHERE id=$1 AND workspace_id=$2 AND release_channel=$3",[k.id,k.workspaceId,k.channel]);
+      return;
+    }
+    const {rows:[f]}=await client.query<{project_id:string;definition:unknown;run_state:RunState|null;run_status:string;revision:number}>(
+      `SELECT f.project_id,f.definition,f.run_state,f.run_status,f.revision FROM research.dataset_workflows f
+        JOIN research.projects p ON p.id=f.project_id AND p.workspace_id=f.workspace_id
+       WHERE f.id=$1 AND f.workspace_id=$2 AND f.release_channel=$3 AND p.status='active'
+        AND (f.run_status='running' OR f.run_requested OR (f.schedule<>'manual' AND f.next_run_at<=now()))
+        AND (f.run_lease_until IS NULL OR f.run_lease_until<=now()) FOR UPDATE OF f SKIP LOCKED`,
+      [k.id,k.workspaceId,k.channel]);
+    if(!f)return;
+    const definition=datasetDefinition.parse(f.definition);
+    const state=f.run_status==="running"&&f.run_state?f.run_state:
+      await loadProjectDataset(client,k.workspaceId,f.project_id).then(r=>initializeRun(r.dataset,r.truncated));
+    const serialized=JSON.stringify(state);
+    if(Buffer.byteLength(serialized)>maxBytes)throw new Error("dataset_storage_budget");
+    const lease=randomUUID();
+    // Lease is longer than the capped local inference request; state is durable before it begins.
+    await client.query(`UPDATE research.dataset_workflows SET run_status='running',run_requested=false,run_state=$2::jsonb,
+       run_progress=$3::jsonb,run_lease=$4,run_lease_until=now()+interval '5 minutes',updated_at=now(),last_error=NULL
+       WHERE id=$1`,[k.id,serialized,JSON.stringify(progress(state,definition)),lease]);
+    return {definition,state,lease,principal:owner.principal_id,revision:f.revision};
+  });
+}
+async function complete(k:Key,c:Claim,state:RunState,error:string|null){
+  const def=datasetDefinition.parse(c.definition);
+  const done=state.stageIndex>=def.stages.length;
+  const serialized=JSON.stringify(state);
+  if(Buffer.byteLength(serialized)>maxBytes)error="dataset_storage_budget";
+  const summary=JSON.stringify(summarizeRun(state));
+  if(Buffer.byteLength(summary)>250000)error="dataset_summary_budget";
+  await withWorkspace(k.workspaceId,async client=>{
+    try{await lockSignalWorkspaceAccess(client,k.channel,k.workspaceId,c.principal);}
+    catch(e){if(!(e instanceof WorkspaceUnavailable))throw e;
+      await client.query("UPDATE research.dataset_workflows SET run_status='failed',run_state=NULL,run_progress=NULL,run_lease=NULL,run_lease_until=NULL,run_requested=false,schedule='manual',next_run_at=NULL,last_error='workspace_unavailable' WHERE id=$1 AND workspace_id=$2 AND run_lease=$3",[k.id,k.workspaceId,c.lease]);return;}
+    await client.query(`UPDATE research.dataset_workflows SET run_state=CASE WHEN $6 THEN run_state ELSE $2::jsonb END,
+      run_status=$3,run_progress=$4::jsonb,run_lease=NULL,run_lease_until=NULL,updated_at=now(),last_error=$5,
+      last_run=CASE WHEN $3='succeeded' THEN $7::jsonb ELSE last_run END,
+      last_run_at=CASE WHEN $3='succeeded' THEN now() ELSE last_run_at END,
+      next_run_at=CASE WHEN $3 IN ('succeeded','failed') AND schedule<>'manual'
+        THEN now()+CASE WHEN schedule='daily' THEN interval '1 day' ELSE interval '7 days' END ELSE next_run_at END
+      WHERE id=$1 AND workspace_id=$8 AND release_channel=$9 AND run_lease=$10 AND revision=$11`,
+    [k.id,error?null:serialized,error?"failed":done?"succeeded":"running",JSON.stringify(progress(state,def)),error,!!error,error?null:summary,k.workspaceId,k.channel,c.lease,c.revision]);
+  });
+}
+export async function advanceDatasetRuns(channel:SignalReleaseChannel){
+  const {rows}=await pool.query<{workflow_id:string;workspace_id:string}>("SELECT * FROM research.pending_dataset_workflows($1)",[channel]);
+  // A single in-flight inference per channel; no parallel GPU fan-out.
+  for(const {workflow_id:id,workspace_id:workspaceId} of rows){
+    const k={id,workspaceId,channel};
+    let c:Claim|undefined;
+    try{
+      c=await claim(k);if(!c)continue;
+      if(Date.now()-Date.parse(c.state.startedAt)>24*60*60*1000)throw new Error("dataset_run_deadline");
+      // The only remote operation is inference. SQL grouping uses the pool on
+      // bound JSON, never reads tenant data and holds no workspace transaction.
+      const state=await stepDatasetRun(pool,datasetDefinition.parse(c.definition),c.state,inferDataset);
+      await complete(k,c,state,null);
+    }catch{
+      console.warn("[signal-dataset-runs] run failed",{workflowId:id});
+      if(c)await complete(k,c,c.state,"dataset_run_failed");
+      else await withWorkspace(workspaceId,client=>client.query(
+        `UPDATE research.dataset_workflows SET run_status='failed',run_requested=false,last_error='dataset_initialization_failed',
+        next_run_at=CASE WHEN schedule='manual' THEN NULL ELSE now()+interval '1 hour' END
+        WHERE id=$1 AND workspace_id=$2 AND release_channel=$3 AND (run_lease_until IS NULL OR run_lease_until<=now())`,[id,workspaceId,channel]));
+    }
+  }
+}
