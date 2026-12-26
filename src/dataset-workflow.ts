@@ -26,7 +26,7 @@ export const stage = z.strictObject({
   outputs:z.array(z.enum(["notification","email","api"])).max(3),
 });
 export const datasetDefinition = z.strictObject({
-  version:z.literal(1), stages:z.array(stage).min(1).max(12),
+  version:z.literal(1), maxAiCalls:z.number().int().min(1).max(600).optional(), maxRunMinutes:z.number().int().min(1).max(1440).optional(), stages:z.array(stage).min(1).max(12),
 }).superRefine(({stages},ctx)=>{
   const seen=new Set(["project"]);
   for(const [i,s] of stages.entries()) {
@@ -145,7 +145,8 @@ export async function finishDatasetStage(client:QueryClient,s:Stage,inputCount:n
   const failed=classifications.filter(v=>v&&typeof v==="object"&&!Array.isArray(v)&&v.status==="failed").length;
   // Do not aggregate failed classifications as valid AI evidence.
   return {output,summary:{id:s.id,name:s.name,input:s.input,inputCount,matchedCount:matched.length,outputCount:output.length,
-    ...(s.ai?{aiSucceeded:matched.length-failed,aiFailed:failed,model:s.ai.model}:{}),
+    ...(s.ai?{aiSucceeded:matched.length-failed,aiFailed:failed,model:s.ai.model,
+      aiUnlabeled:classifications.filter(v=>v&&typeof v==="object"&&!Array.isArray(v)&&v.status==="succeeded"&&v.values&&typeof v.values==="object"&&!Array.isArray(v.values)&&Object.values(v.values).every(x=>x===null)).length}:{}),
     sample:output.slice(0,3).map(r=>r.group?{group:r.group,count:r.count,evidenceIds:r.evidenceIds, ...(r.ai?{ai:r.ai}:{})}:
       {title:r.title,source:r.source,app:r.app,product:r.product,market:r.market,review:r.review,
       extraction:JSON.stringify(r.extraction??null).length<=2000?r.extraction:null, ...(r.ai?{ai:r.ai}:{}),evidenceIds:r.evidenceIds}),
