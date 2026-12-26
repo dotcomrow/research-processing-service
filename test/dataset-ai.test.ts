@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { PGlite } from "@electric-sql/pglite";
+import { aiDefinition, inferDatasetBatch, type Infer } from "../src/dataset-ai.js";
+import { datasetDefinition, type Row } from "../src/dataset-workflow.js";
+process.env.DB_HOST ??= "localhost";
+process.env.DB_USER ??= "fixture";
+process.env.DB_PASSWORD ??= "";
+process.env.KAFKA_BROKERS ??= "localhost:9092";
+const { initializeRun, stepDatasetRun, summarizeRun }=await import("../src/dataset-run.js");
+const ai=aiDefinition.parse({model:"qwen3:14b",instruction:"Classify the text",inputFields:["text"],batchSize:5,requireEvidence:true,
+  fields:[{name:"stance",type:"enum",values:["problem","benefit"]},{name:"issue",type:"enum",values:["auth","schedule","none"]}]});
+function mock(body:Record<string,unknown>){
+  assert.equal(body.model,"qwen3:14b");
+  assert.equal(body.think,false);
+  assert.equal(body.stream,false);
+  assert(!("tools" in body));
+  const messages=body.messages as {content:string}[];
+  const input=JSON.parse(messages[1]!.content) as {records:{id:string;input:{text:string}}[]};
+  return {done:true,message:{content:JSON.stringify({records:input.records.map(r=>({
+      id:r.id,values:{stance:r.input.text.startsWith("Works")?"benefit":"problem",
+        issue:r.input.text.startsWith("Cannot sign in")?"auth":r.input.text.startsWith("Cannot see shifts")?"schedule":"none"},evidenceQuote:r.input.text
+    }))})}};
+}
+test("300 records traverse AI, deterministic filters, SQL grouping, and a second AI stage after persisted checkpoints",async t=>{
+  const db=new PGlite();t.after(()=>db.close());
+  const client=db as unknown as Parameters<typeof stepDatasetRun>[0];
+  const make=(id:string,input:string,extra:object={})=>({id,name:id,input,rules:{match:"all",conditions:[]},groupBy:[],outputs:[],...extra});
+  const definition=datasetDefinition.parse({version:1,stages:[
+    make("classify","project",{ai}),
+    make("complaints","classify",{rules:{match:"all",conditions:[{field:"ai.classify.values.stance",operator:"equals",value:"problem"}]}}),
+    make("groups","complaints",{groupBy:[{field:"app",as:"app"},{field:"ai.classify.values.issue",as:"issue"}]}),
+    make("recurring","groups",{rules:{match:"all",conditions:[{field:"count",operator:"atLeast",value:3}]},outputs:["notification"]}),
+    make("verify","classify",{ai:{...ai,instruction:"Independently classify original text",batchSize:8}}),
+  ]});
+  const rows:Row[]=Array.from({length:300},(_,i)=>({id:"review-"+i,app:"app-"+(i%10),text:(i%3===0?"Cannot sign in":i%3===1?"Cannot see shifts":"Works well")+" "+i,evidenceIds:["review-"+i],analyzed:true}));
+  let state=initializeRun(rows,false);let calls=0;
+  const infer:Infer=async body=>{calls++;return mock(body);};
+  while(state.stageIndex<definition.stages.length){
+    state=JSON.parse(JSON.stringify(await stepDatasetRun(client,definition,state,infer)));
+    assert(calls<110);
+  }
+  assert.equal(calls,98);
+  assert.equal(state.calls,98);
+  assert.equal(state.datasets.classify!.length,300);
+  assert.equal(state.datasets.verify!.length,300);
+  const summary=summarizeRun(state);
+  assert.deepEqual(summary.stages.map(s=>s.outputCount),[300,200,20,20,300]);
+  assert.equal(summary.stages[0]!.aiSucceeded,300);
+  assert.equal(summary.stages[0]!.aiFailed,0);
+  assert.equal(summary.stages[4]!.aiSucceeded,300);
+  assert.equal(summary.stages[3]!.actions[0]!.status,"preview-only");
+  assert.equal(state.datasets.groups!.reduce((sum,r)=>sum+Number(r.count),0),200);
+  assert.equal(new Set(state.datasets.classify!.map(r=>r.id)).size,300);
+});
+test("schema checks reject wrong IDs, invented quotes, missing evidence, invalid enum, and cloud models",async()=>{
+  const rows=[{id:"a",text:"Cannot sign in"},{id:"b",text:"Works well"}];
+  for(const change of [
+    (r:any[])=>{r[0].id="r2";},
+    (r:any[])=>{r[0].evidenceQuote="I paid";},
+    (r:any[])=>{r[0].evidenceQuote=null;},
+    (r:any[])=>{r[0].values.issue="invented";},
+    (r:any[])=>{r.pop();},
+  ]){
+    await assert.rejects(()=>inferDatasetBatch(rows,"classify",ai,async body=>{
+      const reply=mock(body);const result=JSON.parse(reply.message.content);change(result.records);reply.message.content=JSON.stringify(result);return reply;
+    }));
+  }
+  assert.equal(aiDefinition.safeParse({...ai,model:"gpt-4.1"}).success,false);
+});
+test("retry is bounded; failed records retain IDs and explicit null outputs",async t=>{
+  const db=new PGlite();t.after(()=>db.close());
+  const client=db as unknown as Parameters<typeof stepDatasetRun>[0];
+  const d=datasetDefinition.parse({version:1,stages:[{id:"classify",name:"Classify",input:"project",rules:{match:"all",conditions:[]},groupBy:[],outputs:[],ai}]});
+  let state=initializeRun([{id:"a",text:"Cannot log in"},{id:"b",text:"Works well"}],false);
+  let calls=0;while(state.stageIndex<1){state=await stepDatasetRun(client,d,state,async()=>{calls++;throw Error("invalid");});}
+  assert.equal(calls,2);
+  assert.equal(state.summaries[0]!.aiFailed,2);
+  assert.equal(state.summaries[0]!.aiSucceeded,0);
+  assert.deepEqual(state.datasets.classify!.map(r=>r.id),["a","b"]);
+  const output=state.datasets.classify![0]!.ai as any;
+  assert.equal(output.classify.status,"failed");assert.equal(output.classify.values.stance,null);
+});
