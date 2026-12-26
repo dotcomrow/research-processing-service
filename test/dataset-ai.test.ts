@@ -7,7 +7,7 @@ process.env.DB_HOST ??= "localhost";
 process.env.DB_USER ??= "fixture";
 process.env.DB_PASSWORD ??= "";
 process.env.KAFKA_BROKERS ??= "localhost:9092";
-const { initializeRun, stepDatasetRun, summarizeRun }=await import("../src/dataset-run.js");
+const { initializeRun, stepDatasetRun, summarizeRun, progress, datasetFailureCode }=await import("../src/dataset-run.js");
 const ai=aiDefinition.parse({model:"qwen3:14b",instruction:"Classify the text",inputFields:["text"],batchSize:5,requireEvidence:true,
   fields:[{name:"stance",type:"enum",values:["problem","benefit"]},{name:"issue",type:"enum",values:["auth","schedule","none"]}]});
 function mock(body:Record<string,unknown>){
@@ -80,6 +80,28 @@ test("retry is bounded; failed records retain IDs and explicit null outputs",asy
   assert.deepEqual(state.datasets.classify!.map(r=>r.id),["a","b"]);
   const output=state.datasets.classify![0]!.ai as any;
   assert.equal(output.classify.status,"failed");assert.equal(output.classify.values.stance,null);
+});
+test("live progress separates validated, unknown and failed records, and exposes only bounded error codes",async()=>{
+  const d=datasetDefinition.parse({version:1,stages:[{id:"classify",name:"Classify",input:"project",rules:{match:"all",conditions:[]},groupBy:[],outputs:[],ai:{...ai,batchSize:1}}]});
+  let state=initializeRun([{id:"a",text:"Cannot sign in"},{id:"b",text:"Works well"},{id:"c",text:"Unknown"}],false);
+  const client={} as Parameters<typeof stepDatasetRun>[0];
+  const check=()=>progress(state,d);
+  assert.equal(check().total,3);assert.equal(check().processed,0);
+  state=await stepDatasetRun(client,d,state,async body=>mock(body));
+  assert.equal(check().aiSucceeded,1);assert.equal(check().aiFailed,0);
+  // The first attempt may fail transiently; it cannot increment completed records.
+  state=await stepDatasetRun(client,d,state,async()=>{throw Error("dataset_ai_timeout");});
+  assert.equal(check().processed,1);assert.equal(check().attempt,1);assert.equal(check().lastBatchError?.code,"dataset_ai_timeout");
+  // Retry failure is terminal for this row. Persist a bounded code, never provider text.
+  state=await stepDatasetRun(client,d,state,async()=>{throw Error("private review text must never leave the worker");});
+  assert.equal(check().processed,2);assert.equal(check().aiFailed,1);assert.equal(check().lastBatchError?.code,"dataset_ai_unknown");
+  assert.equal(JSON.stringify(state).includes("private review text must never leave the worker"),false);
+  assert.equal(check().lastBatchError?.attempt,2);
+  state=await stepDatasetRun(client,d,state,async()=>({done:true,message:{content:JSON.stringify({records:[{id:"r1",values:{stance:null,issue:null},evidenceQuote:null}]})}}));
+  assert.equal(check().processed,3);assert.equal(check().aiSucceeded,2);assert.equal(check().aiUnlabeled,1);assert.equal(check().aiFailed,1);
+  assert.equal(datasetFailureCode(Error("dataset_ai_http_503")),"dataset_ai_http_503");
+  assert.equal(datasetFailureCode(Error("dataset_ai_http_503 secret")),"dataset_ai_unknown");
+  assert.equal(datasetFailureCode(new SyntaxError("sensitive JSON")),"dataset_ai_invalid_json");
 });
 test("queued workflow requires current revision and paged results stay owner/project/channel scoped",async t=>{
   const db=new PGlite();t.after(()=>db.close());
