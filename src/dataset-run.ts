@@ -78,6 +78,7 @@ async function claim(k:Key):Promise<Claim|undefined>{
       [k.id,k.workspaceId,k.channel]);
     if(!f)return;
     const definition=datasetDefinition.parse(f.definition);
+    await client.query("SET LOCAL statement_timeout='20s'");
     const state=f.run_status==="running"&&f.run_state?f.run_state:
       await loadProjectDataset(client,k.workspaceId,f.project_id).then(r=>initializeRun(r.dataset,r.truncated));
     const serialized=JSON.stringify(state);
