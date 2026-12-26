@@ -40,11 +40,11 @@ test("project dataset excludes other workspaces, deduplicates reviews, and uses 
  const db=new PGlite(); t.after(()=>db.close());
  await db.exec(`CREATE SCHEMA research;
  CREATE TABLE research.source_connections(id text,workspace_id text,source_type_key text);
- CREATE TABLE research.artifacts(id text,workspace_id text,project_id text,source_connection_id text,title text,canonical_url text,source_metadata jsonb,content_sha256 text,captured_at int,published_at int,deleted_at int);
+ CREATE TABLE research.artifacts(id text,workspace_id text,project_id text,source_connection_id text,title text,canonical_url text,source_metadata jsonb,content_sha256 text,captured_at int,published_at int,deleted_at int,body_text text);
  CREATE TABLE research.artifact_analyses(id text,artifact_id text,workspace_id text,project_id text,analysis_type text,summary_text text,result jsonb,created_at int);
  INSERT INTO research.source_connections VALUES ('s','w','google-play'),('s2','other','google-play');`);
  const insert=async(id:string,space:string,project:string,meta:object,digest:string,time:number)=>db.query(
-  "INSERT INTO research.artifacts VALUES ($1,$2,$3,$4,$1,'https://fixture.invalid',$5,$6,$7,$7,NULL)",
+  "INSERT INTO research.artifacts VALUES ($1,$2,$3,$4,$1,'https://fixture.invalid',$5,$6,$7,$7,NULL,NULL)",
   [id,space,project,space==="w"?"s":"s2",JSON.stringify(meta),digest,time]);
  const common={package_id:"com.example.app",country:"us",app_name:"App"};
  await insert("old","w","p",{...common,record_kind:"listing",rating:4.1,downloads_lower_bound:500000},"l1",1);
