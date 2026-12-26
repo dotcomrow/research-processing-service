@@ -81,3 +81,30 @@ test("retry is bounded; failed records retain IDs and explicit null outputs",asy
   const output=state.datasets.classify![0]!.ai as any;
   assert.equal(output.classify.status,"failed");assert.equal(output.classify.values.stance,null);
 });
+test("queued workflow requires current revision and paged results stay owner/project/channel scoped",async t=>{
+  const db=new PGlite();t.after(()=>db.close());
+  const client=db as unknown as import("pg").PoolClient;
+  const {queueDatasetRun,readDatasetResults}=await import("../src/dataset-workflow-store.js");
+  await db.exec(`CREATE SCHEMA research;
+    CREATE TABLE research.dataset_workflows(id text,workspace_id text,project_id text,principal_id text,release_channel text,
+      name text,revision int,definition jsonb,schedule text,next_run_at timestamptz,last_run_at timestamptz,last_run jsonb,last_error text,
+      run_status text,run_progress jsonb,run_state jsonb,run_requested boolean,updated_at timestamptz);
+    INSERT INTO research.dataset_workflows(id,workspace_id,project_id,principal_id,release_channel,name,revision,run_status,run_requested)
+      VALUES('f','w','p','owner','preview','test',2,'idle',false);`);
+  const scope={workspaceId:"w",projectId:"p"};
+  await assert.rejects(()=>queueDatasetRun(client,scope,"owner","preview",1));
+  await assert.rejects(()=>queueDatasetRun(client,scope,"stranger","preview",2));
+  await assert.rejects(()=>queueDatasetRun(client,scope,"owner","production",2));
+  const queued=await queueDatasetRun(client,scope,"owner","preview",2);
+  assert.equal((queued.datasetWorkflow as any).run_status,"queued");
+  const duplicate=await queueDatasetRun(client,scope,"owner","preview",2);
+  assert.equal((duplicate.datasetWorkflow as any).run_status,"queued");
+  const dataset=Array.from({length:21},(_,i)=>({id:"a"+i,text:"Text "+i,ai:{classify:{status:"succeeded",values:{stance:"benefit"}}}}));
+  await db.query("UPDATE research.dataset_workflows SET run_status='succeeded',run_state=$1::jsonb",[JSON.stringify({datasets:{classify:dataset,project:dataset}})]);
+  const result=await readDatasetResults(client,scope,"owner","preview",{stageId:"classify",offset:10}) as any;
+  assert.equal(result.total,21);assert.equal(result.records.length,10);assert.equal(result.records[0].id,"a10");
+  for(const [s,p,c,id] of [[scope,"stranger","preview","classify"],[scope,"owner","production","classify"],
+    [{workspaceId:"w",projectId:"other"},"owner","preview","classify"],[scope,"owner","preview","project"]] as const){
+    assert.deepEqual(await readDatasetResults(client,s,p,c,{stageId:id,offset:0}),{total:0,records:[]});
+  }
+});
