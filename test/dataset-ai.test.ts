@@ -185,3 +185,120 @@ test("queued workflow requires current revision and paged results stay owner/pro
     assert.deepEqual(await readDatasetResults(client,s,p,c,{stageId:id,offset:0}),{total:0,records:[]});
   }
 });
+
+const spanAi=aiDefinition.parse({
+  model:"qwen3:14b",instruction:"Classify complaints",inputFields:["text","title"],batchSize:8,
+  profile:"review-classification",evidenceMode:"span",requireEvidence:true,repairBatchSize:4,
+  fields:[{name:"stance",type:"enum",values:["problem","mixed","benefit","neutral"]},
+    {name:"issue",type:"enum",values:["schedule","auth","alerts","performance","navigation","sync","timekeeping","payroll","billing","privacy","support","availability","other","none"]}]
+});
+const paymentSpan=aiDefinition.parse({...spanAi,profile:"review-payment",fields:[{name:"payment",type:"enum",values:["explicitly_paid","not_established","unclear"]}]});
+type SpanRecord={id:string;spans:{id:string;field:string;text:string}[];repairReason?:string};
+const spanRecords=(body:Record<string,unknown>):SpanRecord[]=>JSON.parse((body.messages as {content:string}[])[1]!.content).records;
+const envelope=(records:unknown[])=>({done:true,message:{content:JSON.stringify({records})}});
+test("span selection preserves actual source offsets and rejects foreign spans, incomplete and inconsistent labels",async()=>{
+  const rows:Row[]=[
+    {id:"a",text:"  Fast to load! Can't sign in. 😞",title:"Login"},
+    {id:"b",text:"Cannot see shifts"},
+    {id:"c",text:"Works well"},
+    {id:"d",text:"Takes forever"},
+    {id:"e",text:"Version 3.0"}
+  ];
+  const results=await inferDatasetBatchPartial(rows,"classify",spanAi,async body=>{
+    const records=spanRecords(body);const [a,b,c,d,e]=records;
+    assert(records.every(r=>r.spans.every(x=>x.id.startsWith(r.id+"s"))));
+    assert(!JSON.stringify(body.format).includes("evidenceQuote"));
+    return envelope([
+      {id:a!.id,values:{stance:"mixed",issue:"auth"},evidenceId:a!.spans.find(x=>x.text==="Can't sign in.")!.id},
+      {id:b!.id,values:{stance:"problem",issue:"schedule"},evidenceId:a!.spans[0]!.id},
+      {id:c!.id,values:{stance:"benefit",issue:"auth"},evidenceId:c!.spans[0]!.id},
+      {id:d!.id,values:{stance:null,issue:null},evidenceId:null},
+      {id:e!.id,values:{stance:"neutral",issue:"none"},evidenceId:null}
+    ]);
+  });
+  assert.deepEqual(results.map(r=>r.failure),[undefined,"invalid_span","inconsistent_labels","missing_classification",undefined]);
+  const first=(results[0]!.row.ai as any).classify;
+  assert.equal(first.evidenceQuote,"Can't sign in.");
+  assert.equal(String(rows[0]!.text).slice(first.evidenceSpan.start,first.evidenceSpan.end),first.evidenceQuote);
+  assert.equal(aiDefinition.safeParse({...spanAi,requireEvidence:false}).success,false);
+  assert.equal(aiDefinition.safeParse({...spanAi,evidenceMode:"quote"}).success,false);
+  assert.equal(aiDefinition.safeParse({...spanAi,fields:ai.fields}).success,false);
+});
+test("payment absence is a real negative result, but positive or unclear claims require owned evidence",async()=>{
+  const results=await inferDatasetBatchPartial([{id:"a",text:"Happy with my shifts."},{id:"b",text:"I paid for the subscription."},{id:"c",text:"I want to pay."}],"pay",paymentSpan,async body=>{
+    const [a,b,c]=spanRecords(body);
+    return envelope([
+      {id:a!.id,values:{payment:"not_established"},evidenceId:null},
+      {id:b!.id,values:{payment:"explicitly_paid"},evidenceId:b!.spans[0]!.id},
+      {id:c!.id,values:{payment:"explicitly_paid"},evidenceId:null}
+    ]);
+  });
+  assert.deepEqual(results.map(r=>r.failure),[undefined,undefined,"missing_evidence"]);
+  assert.equal((results[0]!.row.ai as any).pay.values.payment,"not_established");
+});
+test("299 unique review fixtures, all six stages, targeted batched repairs, timing and exact SQL recurrence after checkpoints",async t=>{
+  const db=new PGlite();t.after(()=>db.close());
+  const client=db as unknown as Parameters<typeof stepDatasetRun>[0];
+  const make=(id:string,input:string,extra:object={})=>({id,name:id,input,rules:{match:"all",conditions:[]},groupBy:[],outputs:[],...extra});
+  const d=datasetDefinition.parse({version:1,maxAiCalls:400,maxRunMinutes:1440,stages:[
+    make("classify","project",{ai:spanAi}),
+    make("payment","classify",{ai:paymentSpan}),
+    make("paid","payment",{rules:{match:"all",conditions:[{field:"ai.payment.values.payment",operator:"equals",value:"explicitly_paid"}]}}),
+    make("complaints","classify",{rules:{match:"any",conditions:[{field:"ai.classify.values.stance",operator:"equals",value:"problem"},{field:"ai.classify.values.stance",operator:"equals",value:"mixed"}]}}),
+    make("groups","complaints",{groupBy:[{field:"source",as:"store"},{field:"app",as:"app"},{field:"ai.classify.values.issue",as:"issue"}]}),
+    make("recurring","groups",{rules:{match:"all",conditions:[{field:"count",operator:"atLeast",value:3}]}})
+  ]});
+  const rows:Row[]=Array.from({length:299},(_,i)=>({id:"review-"+i,source:"apple-app-store",app:"app-"+i%10,title:"Review "+i,
+    text:(i%3===0?"Cannot sign in":i%3===1?"Cannot see shifts":"Works well")+(i===0?". I paid for the subscription.":"."),evidenceIds:["review-"+i]}));
+  let state=initializeRun(rows,false);
+  let initial=0,repairs=0;
+  const infer:Infer=async body=>{
+    const records=spanRecords(body);
+    const payment=((body.messages as {content:string}[])[0]!.content).includes("explicitly_paid");
+    const isRepair=records.some(r=>r.repairReason);
+    if(isRepair){repairs++;assert(records.length<=4);assert(records.every(r=>r.repairReason==="inconsistent_labels"));}
+    else initial++;
+    return envelope(records.map(r=>{
+      const txt=r.spans.find(x=>x.field==="text")!;
+      const number=Number(r.spans.find(x=>x.field==="title")!.text.split(" ")[1]);
+      if(payment){const paid=r.spans.find(x=>x.text.includes("I paid"));return {id:r.id,values:{payment:paid?"explicitly_paid":"not_established"},evidenceId:paid?.id??null};}
+      const problem=txt.text.startsWith("Cannot");
+      const issue=problem?(txt.text.includes("sign in")?"auth":"schedule"):"none";
+      const corrupt=number%7===0&&!isRepair;
+      return {id:r.id,values:{stance:problem?"problem":"benefit",issue:corrupt?(problem?"none":"auth"):issue},evidenceId:txt.id};
+    }));
+  };
+  while(state.stageIndex<d.stages.length)state=JSON.parse(JSON.stringify(await stepDatasetRun(client,d,state,infer)));
+  assert.equal(initial,76);assert.equal(repairs,11);
+  assert.equal(state.calls,87);
+  const summary=summarizeRun(state);
+  assert.deepEqual(summary.stages.map(s=>s.outputCount),[299,299,1,200,20,20]);
+  assert.equal(summary.stages[0]!.aiFailed,0);
+  assert.equal(summary.stages[0]!.aiMetrics?.repairRows,43);
+  assert.equal(summary.stages[0]!.aiMetrics?.repairCalls,11);
+  assert.equal(summary.stages[1]!.aiMetrics?.repairCalls,0);
+  assert.equal(summary.stages[1]!.aiMetrics?.initialCalls,38);
+  assert.equal(summary.stages[0]!.aiUnlabeled,0);
+  assert(summary.durationMs>=0);
+  assert.equal(state.datasets.classify!.filter(r=>(r.ai as any).classify.repairAttempted).length,43);
+});
+test("repair limit zero and run model-call cap are enforced",async()=>{
+  const d=datasetDefinition.parse({version:1,maxAiCalls:1,stages:[{
+    id:"classify",name:"Classify",input:"project",rules:{match:"all",conditions:[]},groupBy:[],outputs:[],ai:{...spanAi,repairLimit:0}
+  }]});
+  const client={} as Parameters<typeof stepDatasetRun>[0];
+  let state=initializeRun([{id:"a",text:"Cannot sign in"}],false);
+  state=await stepDatasetRun(client,d,state,async body=>envelope(spanRecords(body).map(r=>({id:r.id,values:{stance:"problem",issue:"none"},evidenceId:r.spans[0]!.id}))));
+  state=await stepDatasetRun(client,d,state,async()=>{throw Error("must not repair");});
+  assert.equal(state.stageIndex,1);assert.equal(state.calls,1);assert.equal(state.summaries[0]!.aiFailed,1);
+  assert.equal(datasetDefinition.safeParse({...d,maxAiCalls:601}).success,false);
+});
+test("empty input cannot erase readable siblings in span mode",async()=>{
+  const rows:Row[]=[{id:"a",text:"Cannot sign in"},{id:"b",text:"  ",title:null},{id:"c",text:"Works"}];
+  const result=await inferDatasetBatchPartial(rows,"classify",spanAi,async body=>{
+    const records=spanRecords(body);assert.equal(records.length,2);
+    return envelope(records.map((r,i)=>({id:r.id,values:{stance:i?"benefit":"problem",issue:i?"none":"auth"},evidenceId:r.spans[0]!.id})));
+  });
+  assert.deepEqual(result.map(r=>r.row.id),["a","b","c"]);
+  assert.deepEqual(result.map(r=>r.failure),[undefined,"missing_input",undefined]);
+});
