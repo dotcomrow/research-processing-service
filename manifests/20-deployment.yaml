@@ -30,7 +30,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: service
-          image: ghcr.io/dotcomrow/research-processing-service@sha256:493cf4a52aae2fd2731acdfbaf862d09e2440cf7963298d5981212b313fa2566
+          image: ghcr.io/dotcomrow/research-processing-service:latest
           imagePullPolicy: Always
           ports: [{ name: health, containerPort: 8080 }, { name: preview-cleanup, containerPort: 8081 }]
           envFrom:
