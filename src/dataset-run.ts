@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import type { PoolClient } from "pg";
 import { datasetDefinition, filterDataset, finishDatasetStage, loadProjectDataset, type DatasetDefinition, type Row } from "./dataset-workflow.js";
 import { failedDatasetBatch, inferDatasetBatch, type Infer } from "./dataset-ai.js";
@@ -7,9 +8,23 @@ import { pool, withWorkspace } from "./db.js";
 import { lockSignalWorkspaceAccess, WorkspaceUnavailable, type SignalReleaseChannel } from "./signal-answer.js";
 
 type Summary=Awaited<ReturnType<typeof finishDatasetStage>>["summary"];
+type BatchError={stageId:string;code:string;offset:number;attempt:number;elapsedMs:number};
+// Only allowlisted codes cross the progress/log boundary. Unexpected errors
+// may contain provider bodies or source text; never expose their messages.
+export function datasetFailureCode(error:unknown):string{
+  if(error instanceof z.ZodError)return "dataset_ai_schema";
+  if(error instanceof SyntaxError)return "dataset_ai_invalid_json";
+  if(error instanceof Error){
+    if(["dataset_ai_requires_internal_ollama","dataset_ai_timeout","dataset_ai_transport","dataset_ai_invalid_provider_json",
+      "batch_limit","missing_input","incomplete_response","record_id_mismatch","missing_evidence","ungrounded_quote"].includes(error.message))return error.message;
+    if(/^dataset_ai_http_[1-5][0-9]{2}$/.test(error.message))return error.message;
+  }
+  return "dataset_ai_unknown";
+}
 export type RunState={
   runId:string; startedAt:string; stageIndex:number; offset:number; attempt:number; calls:number;
   datasets:Record<string,Row[]>; working:Row[]|null; summaries:Summary[]; truncated:boolean;
+  lastBatchError?:BatchError;lastBatchElapsedMs?:number;
 };
 const maxBytes=30*1024*1024;
 const maxCalls=600;
@@ -24,8 +39,25 @@ export function summarizeRun(s:RunState){
 }
 export function progress(s:RunState,d:DatasetDefinition){
   const stage=d.stages[s.stageIndex];
+  const total=stage?(s.working?.length??filterDataset(stage,s.datasets[stage.input]!).length):0;
+  const counts={aiSucceeded:0,aiFailed:0,aiUnlabeled:0};
+  if(stage?.ai){
+    for(const row of (s.working??[]).slice(0,s.offset)){
+      const ai=row.ai;
+      if(!ai||typeof ai!=="object"||Array.isArray(ai))continue;
+      const result=ai[stage.id];
+      if(!result||typeof result!=="object"||Array.isArray(result))continue;
+      if(result.status==="failed")counts.aiFailed++;
+      else if(result.status==="succeeded"){
+        counts.aiSucceeded++;
+        const values=result.values;
+        if(values&&typeof values==="object"&&!Array.isArray(values)&&Object.values(values).every(v=>v===null))counts.aiUnlabeled++;
+      }
+    }
+  }
   return {runId:s.runId,stageIndex:s.stageIndex,stageCount:d.stages.length,stageName:stage?.name??null,
-    processed:s.offset,total:s.working?.length??0,calls:s.calls,inputCount:s.datasets.project!.length};
+    processed:s.offset,total,calls:s.calls,inputCount:s.datasets.project!.length,
+    ...(stage?.ai?{...counts,attempt:s.attempt,lastBatchElapsedMs:s.lastBatchElapsedMs,lastBatchError:s.lastBatchError}:{} )};
 }
 /** Advance at most one bounded remote request, or one SQL stage. Retry a bad batch once;
  * retain failed rows explicitly instead of inventing or silently dropping results. */
@@ -38,22 +70,27 @@ export async function stepDatasetRun(client:Pick<PoolClient,"query">,d:DatasetDe
     if(s.calls>=maxCalls)throw new Error("ai_call_budget_exhausted");
     const batch=s.working.slice(s.offset,s.offset+stage.ai.batchSize);
     s.calls++; // bounded including retry attempts
+    const started=Date.now();
     try{
       const values=await inferDatasetBatch(batch,stage.id,stage.ai,infer);
       s.working.splice(s.offset,batch.length,...values);
       s.offset+=batch.length;s.attempt=0;
-    }catch{
+    }catch(error){
+      const code=datasetFailureCode(error);
+      s.lastBatchError={stageId:stage.id,code,offset:s.offset,attempt:s.attempt+1,elapsedMs:Date.now()-started};
+      console.warn("[signal-dataset-runs] local AI batch failed",{runId:s.runId,model:stage.ai.model,...s.lastBatchError});
       if(s.attempt===0)s.attempt=1;
       else {
-        s.working.splice(s.offset,batch.length,...failedDatasetBatch(batch,stage.id,stage.ai));
+        s.working.splice(s.offset,batch.length,...failedDatasetBatch(batch,stage.id,stage.ai,code));
         s.offset+=batch.length;s.attempt=0;
       }
     }
+    s.lastBatchElapsedMs=Date.now()-started;
     return s;
   }
   const {output,summary}=await finishDatasetStage(client,stage,input.length,s.working);
   s.datasets[stage.id]=output;s.summaries.push(summary);
-  s.stageIndex++;s.offset=0;s.attempt=0;s.working=null;
+  s.stageIndex++;s.offset=0;s.attempt=0;s.working=null;s.lastBatchError=undefined;s.lastBatchElapsedMs=undefined;
   return s;
 }
 type Key={id:string;workspaceId:string;channel:SignalReleaseChannel};
