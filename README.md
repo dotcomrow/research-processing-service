@@ -67,3 +67,9 @@ kubectl apply --dry-run=client -f manifests/
 A quote check verifies text presence. Inspect the original when deciding whether the purchase is relevant. Job keys are generated independently and only identical keys are combined. Broad keys can combine several defects and synonyms can split related reports. Counts describe the collected sample and cannot establish unique buyers, demand for a proposed product or willingness to switch. Mixed reviews contribute to both problems and benefits. Older summaries can supply unclassified examples but do not contribute to purchase counts.
 
 Run `npm test` to exercise SQL against embedded PostgreSQL and verify tenant isolation, review edits, missing extractions, citation limits, feedback mapping, and both result-action channels. No external database or model is needed for these regression tests.
+
+## License
+
+Original work in this repository is licensed under the
+[GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
+Third-party materials and files with separate license notices retain their own terms.
