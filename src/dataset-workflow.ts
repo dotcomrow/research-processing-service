@@ -15,8 +15,7 @@ const rule = z.discriminatedUnion("operator",[
   z.strictObject({field:path,operator:z.literal("exists")}),
   z.strictObject({field:path,operator:z.literal("equals"),value:scalar}),
   z.strictObject({field:path,operator:z.literal("contains"),value:z.string().min(1).max(500)}),
-  z.strictObject({field:path,operator:z.literal("atLeast"),value:z.number()}),
-  z.strictObject({field:path,operator:z.literal("atMost"),value:z.number()}),
+  z.strictObject({field:path,operator:z.enum(["atLeast","atMost","greaterThan","lessThan"]),value:z.number()}),
 ]);
 export const stage = z.strictObject({
   id, name:z.string().trim().min(1).max(100), input:id,
@@ -46,7 +45,13 @@ function matches(row:Row,rule:Rule):boolean {
   if(rule.operator==="equals") return actual!==undefined && actual===rule.value;
   if(rule.operator==="contains") return typeof actual==="string" ? actual.toLowerCase().includes(rule.value.toLowerCase())
     : Array.isArray(actual) && actual.some(x=>typeof x==="string"&&x.toLowerCase()===rule.value.toLowerCase());
-  return typeof actual==="number" && (rule.operator==="atLeast"?actual>=rule.value:actual<=rule.value);
+  if (typeof actual !== "number") return false;
+  switch (rule.operator) {
+    case "atLeast": return actual >= rule.value;
+    case "atMost": return actual <= rule.value;
+    case "greaterThan": return actual > rule.value;
+    case "lessThan": return actual < rule.value;
+  }
 }
 
 const maximum=2000;

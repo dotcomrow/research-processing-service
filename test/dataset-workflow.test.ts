@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { PGlite } from "@electric-sql/pglite";
-import { datasetDefinition, loadProjectDataset, previewDatasetWorkflow } from "../src/dataset-workflow.js";
+import { datasetDefinition, filterDataset, loadProjectDataset, previewDatasetWorkflow, type Row } from "../src/dataset-workflow.js";
 const stage=(id:string,input:string,conditions:unknown[]=[],groupBy:unknown[]=[],outputs:unknown[]=[])=>({id,name:id,input,rules:{match:"all",conditions},groupBy,outputs});
 const pipeline={version:1,stages:[
  stage("market","project",[{field:"market.downloadsLowerBound",operator:"atLeast",value:1000000}]),
@@ -35,6 +35,32 @@ test("invalid stage references, cycles, duplicate ids/aliases, unsafe paths and 
   [stage("a","project",[{field:"__proto__.x",operator:"exists"}])],
   Array.from({length:13},(_,i)=>stage("s"+i,i?"s"+(i-1):"project")),
  ]) assert.equal(datasetDefinition.safeParse({version:1,stages}).success,false);
+});
+
+test("numeric bounds distinguish strict and inclusive marketplace thresholds", () => {
+  const conditions = [
+    { field: "market.rating", operator: "lessThan", value: 3.5 },
+    { field: "market.downloadsLowerBound", operator: "greaterThan", value: 200_000 },
+  ];
+  const marketStage = (rules: unknown[]) => datasetDefinition.parse({
+    version: 1, stages: [stage("market", "project", rules)],
+  }).stages[0]!;
+  const rows: Row[] = [
+    { id: "match", market: { rating: 3.49, downloadsLowerBound: 200_001 } },
+    { id: "rating-edge", market: { rating: 3.5, downloadsLowerBound: 200_001 } },
+    { id: "download-edge", market: { rating: 3.49, downloadsLowerBound: 200_000 } },
+    { id: "ambiguous-band", market: { rating: 3.49, downloadsLowerBound: 100_000 } },
+    { id: "unknown-downloads", market: { rating: 3.49, downloadsLowerBound: null } },
+    { id: "unknown-rating", market: { downloadsLowerBound: 500_000 } },
+    { id: "text-downloads", market: { rating: 3.49, downloadsLowerBound: "500000" } },
+  ];
+  assert.deepEqual(filterDataset(marketStage(conditions), rows).map(row => row.id), ["match"]);
+  const inclusive = marketStage([
+    { ...conditions[0], operator: "atMost" },
+    { ...conditions[1], operator: "atLeast" },
+  ]);
+  assert.deepEqual(filterDataset(inclusive, rows).map(row => row.id), ["match", "rating-edge", "download-edge"]);
+  assert.throws(() => marketStage([{ ...conditions[0], value: "3.5" }]));
 });
 test("project dataset excludes other workspaces, deduplicates reviews, and uses current listing metrics",async t=>{
  const db=new PGlite(); t.after(()=>db.close());
