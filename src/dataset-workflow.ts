@@ -23,6 +23,11 @@ export const stage = z.strictObject({
   groupBy:z.array(z.strictObject({field:path,as:id})).max(5),
   ai:aiDefinition.optional(),
   outputs:z.array(z.enum(["notification","email","api"])).max(3),
+  integration: z.strictObject({
+    id: z.uuid(),
+    revision: z.number().int().positive(),
+    fields: z.array(path).min(1).max(16).refine(fields => new Set(fields).size === fields.length),
+  }).optional(),
 });
 export const datasetDefinition = z.strictObject({
   version:z.literal(1), maxAiCalls:z.number().int().min(1).max(600).optional(), maxRunMinutes:z.number().int().min(1).max(1440).optional(), stages:z.array(stage).min(1).max(12),
@@ -155,6 +160,7 @@ export async function finishDatasetStage(client:QueryClient,s:Stage,inputCount:n
     sample:output.slice(0,3).map(r=>r.group?{group:r.group,count:r.count,evidenceIds:r.evidenceIds, ...(r.ai?{ai:r.ai}:{})}:
       {title:r.title,source:r.source,app:r.app,product:r.product,market:r.market,review:r.review,
       extraction:JSON.stringify(r.extraction??null).length<=2000?r.extraction:null, ...(r.ai?{ai:r.ai}:{}),evidenceIds:r.evidenceIds}),
+    ...(s.integration ? { integration: { id: s.integration.id, recordCount: output.length, delivered: 0 } } : {}),
     actions:s.outputs.map(action=>({action,recordCount:output.length,status:"preview-only"}))}};
 }
 export async function previewDatasetWorkflow(client:QueryClient,definition:unknown,source:Row[],truncated=false) {

@@ -68,14 +68,16 @@ export function selectPublicWorkflowAddress(addresses: string[]): string {
   return addresses[0]!;
 }
 
-export async function callWorkflowService(endpoint: URL, input: JsonObject, runId: string): Promise<Json> {
+export async function callWorkflowService(
+  endpoint: URL, input: JsonObject, runId: string, maxRequestBytes = 8192,
+): Promise<Json> {
   const resolver = new Resolver({ timeout: 2000, tries: 1 });
   let addresses: string[];
   try { addresses = await resolver.resolve4(endpoint.hostname); }
   catch { throw new WorkflowStepError("destination_unavailable"); }
   const address = selectPublicWorkflowAddress(addresses);
   const body = JSON.stringify(input);
-  if (Buffer.byteLength(body) > 8192) throw new WorkflowStepError("request_too_large");
+  if (Buffer.byteLength(body) > maxRequestBytes) throw new WorkflowStepError("request_too_large");
 
   return new Promise((resolve, reject) => {
     // Connect to the checked address and keep certificate verification bound to the configured DNS name.

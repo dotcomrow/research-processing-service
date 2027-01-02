@@ -73,3 +73,29 @@ Run `npm test` to exercise SQL against embedded PostgreSQL and verify tenant iso
 Original work in this repository is licensed under the
 [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
 Third-party materials and files with separate license notices retain their own terms.
+
+## Dataset workflow integrations
+
+Create an enabled HTTPS receiver in Signal's dataset workflow editor and attach
+it to a stage with **Run Integration**. Integrations belong to the signed-in
+owner, workspace, and release channel. Choose the output paths to send from
+each record. The worker sends one JSON POST per record with `runId`, `stageId`,
+and a `record` object keyed by the selected paths. Paths with no value are
+sent as null. Previews only show how many records would be sent.
+
+The receiver must make its write idempotent using the HTTPS `Idempotency-Key`
+header, and return a successful HTTP response with JSON `{"accepted":true}`
+only after the write has been committed. The worker pauses on an unsuccessful
+delivery. Resume from Signal to replay from the last acknowledged record with
+the same keys. A lease can expire before the worker checkpoints its last
+receipts, so a receiver must acknowledge previously accepted keys again.
+Editing or disabling an integration invalidates its selection in saved
+workflows until the owner selects its current version.
+
+The receiver owns its authorization and downstream database credentials. Signal
+accepts public HTTPS URLs and does not accept credentials in URLs. When a
+receiver writes to a database, it can use the stage ID to route listing,
+review, and evidence records; use stable store, app, territory and review IDs
+for upserts across distinct runs. This uses the existing dataset input and its
+2,000-record limit. Full catalog coverage depends on a complete authorized
+input feed and a separate catalog traversal process.

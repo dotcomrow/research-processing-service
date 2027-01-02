@@ -37,7 +37,7 @@ export async function previewProjectDataset(client:PoolClient,scope:Scope,defini
 }
 export async function queueDatasetRun(client:PoolClient,scope:Scope,principal:string,channel:SignalReleaseChannel,revision:number){
   const {rows:[workflow]}=await client.query(
-    `UPDATE research.dataset_workflows SET run_requested=true,run_status='queued',run_progress=NULL,run_state=NULL,last_error=NULL,updated_at=now()
+    `UPDATE research.dataset_workflows SET run_requested=true,run_status='queued',run_progress=NULL,run_state=CASE WHEN last_error='dataset_integration_delivery' THEN run_state ELSE NULL END,last_error=NULL,updated_at=now()
       WHERE workspace_id=$1 AND project_id=$2 AND principal_id=$3 AND release_channel=$4
         AND revision=$5 AND run_status NOT IN ('running','queued') RETURNING ${columns}`,
     [scope.workspaceId,scope.projectId,principal,channel,revision]);

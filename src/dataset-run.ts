@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { PoolClient } from "pg";
 import { datasetDefinition, filterDataset, finishDatasetStage, loadProjectDataset, type DatasetDefinition, type Row } from "./dataset-workflow.js";
 import { failedDatasetBatch, inferDatasetBatchPartial, type Infer } from "./dataset-ai.js";
+import { deliverDatasetBatch, loadDatasetIntegration, type DeliveryCheckpoint } from "./dataset-integrations.js";
 import { inferDataset } from "./ollama.js";
 import { pool, withWorkspace } from "./db.js";
 import { lockSignalWorkspaceAccess, WorkspaceUnavailable, type SignalReleaseChannel } from "./signal-answer.js";
@@ -25,6 +26,8 @@ export function datasetFailureCode(error:unknown):string{
 export type RunState={
   runId:string; startedAt:string; stageIndex:number; offset:number; attempt:number; calls:number;
   datasets:Record<string,Row[]>; working:Row[]|null; summaries:Summary[]; truncated:boolean;
+  delivery?: DeliveryCheckpoint;
+  deadlineStartedAt?: string;
   lastBatchError?:BatchError;lastBatchElapsedMs?:number;stageMetrics?:AiMetrics;
 };
 const maxBytes=30*1024*1024;
@@ -62,6 +65,12 @@ function futureCallReserve(s:RunState,d:DatasetDefinition){
 }
 export function progress(s:RunState,d:DatasetDefinition){
   const stage=d.stages[s.stageIndex];
+  const delivery = s.delivery && stage ? {
+    delivering: true,
+    deliveryError: s.delivery.error,
+    processed: s.delivery.offset,
+    total: s.datasets[stage.id]!.length,
+  } : undefined;
   const total=stage?(s.working?.length??filterDataset(stage,s.datasets[stage.input]!).length):0;
   const counts={aiSucceeded:0,aiFailed:0,aiUnlabeled:0};
   if(stage?.ai){
@@ -77,8 +86,8 @@ export function progress(s:RunState,d:DatasetDefinition){
     }
   }
   return {runId:s.runId,stageIndex:s.stageIndex,stageCount:d.stages.length,stageName:stage?.name??null,
-    processed:s.offset,total,calls:s.calls,inputCount:s.datasets.project!.length,
-    ...(stage?.ai?{...counts,attempt:s.attempt,repairPending:s.calls<callLimit(d)-futureCallReserve(s,d)?Math.min(
+    processed:s.offset,total,...delivery,calls:s.calls,inputCount:s.datasets.project!.length,
+    ...(stage?.ai&&!delivery?{...counts,attempt:s.attempt,repairPending:s.calls<callLimit(d)-futureCallReserve(s,d)?Math.min(
       (s.working??[]).slice(0,s.offset).filter(r=>repairable(r,stage.id)).length,
       Math.max(0,(stage.ai.repairLimit??2000)-(s.working??[]).filter(r=>stageResult(r,stage.id)?.repairAttempted===true).length)):0,
       lastBatchElapsedMs:s.lastBatchElapsedMs,lastBatchError:s.lastBatchError,aiMetrics:s.stageMetrics}:{} )};
@@ -87,7 +96,7 @@ export function progress(s:RunState,d:DatasetDefinition){
  * retain failed rows explicitly instead of inventing or silently dropping results. */
 export async function stepDatasetRun(client:Pick<PoolClient,"query">,d:DatasetDefinition,s:RunState,infer:Infer):Promise<RunState>{
   const stage=d.stages[s.stageIndex];
-  if(!stage)return s;
+  if(!stage || s.delivery)return s;
   const input=s.datasets[stage.input]!;
   if(!s.working)s.working=filterDataset(stage,input);
   if(stage.ai&&s.offset<s.working.length){
@@ -154,7 +163,9 @@ export async function stepDatasetRun(client:Pick<PoolClient,"query">,d:DatasetDe
   }
   const {output,summary}=await finishDatasetStage(client,stage,input.length,s.working);
   s.datasets[stage.id]=output;s.summaries.push({...summary,...(stage.ai?{aiMetrics:metrics(s)}:{})});
-  s.stageIndex++;s.offset=0;s.attempt=0;s.working=null;s.lastBatchError=undefined;s.lastBatchElapsedMs=undefined;s.stageMetrics=undefined;
+  s.offset=0;s.attempt=0;s.working=null;s.lastBatchError=undefined;s.lastBatchElapsedMs=undefined;s.stageMetrics=undefined;
+  if (stage.integration && output.length) s.delivery = { offset: 0 };
+  else s.stageIndex++;
   return s;
 }
 type Key={id:string;workspaceId:string;channel:SignalReleaseChannel};
@@ -180,8 +191,11 @@ async function claim(k:Key):Promise<Claim|undefined>{
     if(!f)return;
     const definition=datasetDefinition.parse(f.definition);
     await client.query("SET LOCAL statement_timeout='20s'");
-    const state=f.run_status==="running"&&f.run_state?f.run_state:
-      await loadProjectDataset(client,k.workspaceId,f.project_id).then(r=>initializeRun(r.dataset,r.truncated));
+    const checkpoint = f.run_state && (f.run_status === "running" || f.run_state.delivery?.error)
+      ? f.run_state : null;
+    const state: RunState = checkpoint ?? await loadProjectDataset(client, k.workspaceId, f.project_id)
+      .then(r => initializeRun(r.dataset, r.truncated));
+    if (checkpoint && f.run_status !== "running") state.deadlineStartedAt = new Date().toISOString();
     const serialized=JSON.stringify(state);
     if(Buffer.byteLength(serialized)>maxBytes)throw new Error("dataset_storage_budget");
     const lease=randomUUID();
@@ -199,6 +213,7 @@ async function complete(k:Key,c:Claim,state:RunState,error:string|null){
   if(Buffer.byteLength(serialized)>maxBytes)error="dataset_storage_budget";
   const summary=JSON.stringify(summarizeRun(state));
   if(Buffer.byteLength(summary)>250000)error="dataset_summary_budget";
+  const keepDeliveryCheckpoint = error === "dataset_integration_delivery";
   await withWorkspace(k.workspaceId,async client=>{
     try{await lockSignalWorkspaceAccess(client,k.channel,k.workspaceId,c.principal);}
     catch(e){if(!(e instanceof WorkspaceUnavailable))throw e;
@@ -210,24 +225,72 @@ async function complete(k:Key,c:Claim,state:RunState,error:string|null){
       next_run_at=CASE WHEN $3 IN ('succeeded','failed') AND schedule<>'manual'
         THEN now()+CASE WHEN schedule='daily' THEN interval '1 day' ELSE interval '7 days' END ELSE next_run_at END
       WHERE id=$1 AND workspace_id=$8 AND release_channel=$9 AND run_lease=$10 AND revision=$11`,
-    [k.id,error?null:serialized,error?"failed":done?"succeeded":"running",JSON.stringify(progress(state,def)),error,!!error,error?null:summary,k.workspaceId,k.channel,c.lease,c.revision]);
+    [k.id,error&&!keepDeliveryCheckpoint?null:serialized,error?"failed":done?"succeeded":"running",JSON.stringify(progress(state,def)),error,!!error&&!keepDeliveryCheckpoint,error?null:summary,k.workspaceId,k.channel,c.lease,c.revision]);
   });
 }
+async function advanceDelivery(k: Key, c: Claim, definition: DatasetDefinition) {
+  const { state } = c;
+  const delivery = state.delivery!;
+  const stage = definition.stages[state.stageIndex]!;
+  const ref = stage.integration!;
+  const rows = state.datasets[stage.id]!;
+  const integration = await withWorkspace(k.workspaceId, async client => {
+    await lockSignalWorkspaceAccess(client, k.channel, k.workspaceId, c.principal);
+    const lease = await client.query(
+      `SELECT 1 FROM research.dataset_workflows f JOIN research.projects p
+         ON p.id=f.project_id AND p.workspace_id=f.workspace_id AND p.status='active'
+       WHERE f.id=$1 AND f.workspace_id=$2 AND f.release_channel=$3 AND f.revision=$4
+         AND f.run_lease=$5 AND f.run_lease_until > now()`,
+      [k.id, k.workspaceId, k.channel, c.revision, c.lease],
+    );
+    if (lease.rowCount) return loadDatasetIntegration(client, k.workspaceId, c.principal, k.channel, ref);
+  });
+  if (!integration) {
+    delivery.error = "integration_unavailable";
+    return "dataset_integration_delivery";
+  }
+  state.delivery = await deliverDatasetBatch(integration.endpoint, ref, rows, delivery.offset,
+    { runId: state.runId, stageId: stage.id });
+  if (state.delivery.error) return "dataset_integration_delivery";
+  if (state.delivery.offset === rows.length) {
+    state.summaries[state.stageIndex]!.integration!.delivered = rows.length;
+    delete state.delivery;
+    state.stageIndex++;
+  }
+  return null;
+}
+
 export async function advanceDatasetRuns(channel:SignalReleaseChannel){
   const {rows}=await pool.query<{workflow_id:string;workspace_id:string}>("SELECT * FROM research.pending_dataset_workflows($1)",[channel]);
   // A single in-flight inference per channel; no parallel GPU fan-out.
   for(const {workflow_id:id,workspace_id:workspaceId} of rows){
     const k={id,workspaceId,channel};
     let c:Claim|undefined;
+    let delivering = false;
     try{
       c=await claim(k);if(!c)continue;
-      if(Date.now()-Date.parse(c.state.startedAt)>(datasetDefinition.parse(c.definition).maxRunMinutes??1440)*60*1000)throw new Error("dataset_run_deadline");
-      // The only remote operation is inference. SQL grouping uses the pool on
-      // bound JSON, never reads tenant data and holds no workspace transaction.
-      const state=await stepDatasetRun(pool,datasetDefinition.parse(c.definition),c.state,inferDataset);
-      await complete(k,c,state,null);
+      const definition = datasetDefinition.parse(c.definition);
+      delivering = Boolean(c.state.delivery);
+      if(Date.now()-Date.parse(c.state.deadlineStartedAt ?? c.state.startedAt)>(definition.maxRunMinutes??1440)*60*1000) {
+        if (c.state.delivery) {
+          c.state.delivery.error = "dataset_run_deadline";
+          await complete(k, c, c.state, "dataset_integration_delivery");
+          continue;
+        }
+        throw new Error("dataset_run_deadline");
+      }
+      if (c.state.delivery) {
+        const error = await advanceDelivery(k, c, definition);
+        await complete(k, c, c.state, error);
+      } else {
+        const state = await stepDatasetRun(pool, definition, c.state, inferDataset);
+        await complete(k, c, state, null);
+      }
     }catch(error){
       console.warn("[signal-dataset-runs] run failed",{workflowId:id});
+      // A database interruption after a receiver write can leave an ambiguous
+      // commit. Keep the durable lease and replay from its checkpoint on expiry.
+      if (delivering) continue;
       if(c){const code=datasetFailureCode(error);await complete(k,c,c.state,["ai_call_budget_exhausted","dataset_run_deadline"].includes(code)?code:"dataset_run_failed");}
       else await withWorkspace(workspaceId,client=>client.query(
         `UPDATE research.dataset_workflows SET run_status='failed',run_requested=false,last_error='dataset_initialization_failed',
