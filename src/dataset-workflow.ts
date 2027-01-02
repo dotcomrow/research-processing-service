@@ -40,9 +40,13 @@ const handoff = z.strictObject({
   revision: z.number().int().positive(),
   input: datasetList,
 });
+const sourceFields = z.array(z.strictObject({ path, as: id.refine(name => !["constructor", "prototype"].includes(name)) })).min(1).max(16)
+  .refine(fields => new Set(fields.map(field => field.as)).size === fields.length, "Source field names must be unique.");
+type SourceFields = z.infer<typeof sourceFields>;
 export const datasetDefinition = z.strictObject({
   version:z.literal(1), maxAiCalls:z.number().int().min(1).max(600).optional(), maxRunMinutes:z.number().int().min(1).max(1440).optional(), stages:z.array(stage).min(1).max(12),
   trigger: z.literal("workflow").optional(),
+  sourceFields: sourceFields.optional(),
   then: handoff.optional(),
 }).superRefine(({stages, then},ctx)=>{
   const seen=new Set(["project"]);
@@ -102,15 +106,22 @@ function matches(row:Row,rule:Rule):boolean {
 }
 
 const maximum=2000;
-export async function loadProjectDataset(client:QueryClient,workspaceId:string,projectId:string) {
+export async function loadProjectDataset(
+  client: QueryClient, workspaceId: string, projectId: string, sourceFields?: SourceFields,
+) {
+  const fields = sourceFields ?? [];
+  const projected = fields.length > 0;
   // Choose the latest revision of the source record, then collapse identical
   // copies in the same product/source. Never treat repeated snapshots as new reports.
   const {rows}=await client.query<{
     id:string; title:string|null; url:string|null; source:string; metadata:Row; market:Row|null;
     summary:string|null; extraction:unknown; analyzed:boolean; text:string|null;
+    record: Row | null; record_oversize: boolean;
   }>(`WITH scoped AS (
     SELECT a.id,a.title,left(a.body_text,8000) AS text,a.canonical_url AS url,a.source_metadata AS metadata,a.content_sha256,a.captured_at,a.published_at,
       sc.source_type_key AS source,a.source_connection_id,
+      CASE WHEN $4::boolean THEN coalesce(nullif(regexp_replace(a.source_external_id, '#sha256=[0-9a-f]{64}$', ''),''),a.id::text)
+        ELSE NULL END AS external_identity,
       CASE WHEN sc.source_type_key='google-play' THEN nullif(a.source_metadata->>'package_id','')
            WHEN sc.source_type_key='apple-app-store' THEN nullif(a.source_metadata->>'track_id','') END AS product,
       aa.id IS NOT NULL AS analyzed,aa.summary_text AS summary,aa.result->'custom_extraction' AS extraction
@@ -124,24 +135,38 @@ export async function loadProjectDataset(client:QueryClient,workspaceId:string,p
     FROM scoped WHERE product IS NOT NULL AND metadata->>'record_kind'='listing'
     ORDER BY source,product,metadata->>'country',captured_at DESC,id
   ), revisions AS (
-    SELECT DISTINCT ON (source,coalesce(product,source_connection_id::text),
-      CASE WHEN product IS NOT NULL AND metadata->>'record_kind'='listing' THEN 'listing:'||coalesce(metadata->>'country','')
-        ELSE coalesce(nullif(metadata->>'review_id',''),id::text) END) *
-    FROM scoped
-    ORDER BY source,coalesce(product,source_connection_id::text),
-      CASE WHEN product IS NOT NULL AND metadata->>'record_kind'='listing' THEN 'listing:'||coalesce(metadata->>'country','')
-        ELSE coalesce(nullif(metadata->>'review_id',''),id::text) END,
-      published_at DESC NULLS LAST,captured_at DESC,id
+    SELECT DISTINCT ON (source,record_scope,record_identity) *
+    FROM (
+      SELECT *,
+        CASE WHEN $4::boolean THEN source_connection_id::text ELSE coalesce(product,source_connection_id::text) END AS record_scope,
+        CASE WHEN $4::boolean THEN external_identity
+          WHEN product IS NOT NULL AND metadata->>'record_kind'='listing' THEN 'listing:'||coalesce(metadata->>'country','')
+          ELSE coalesce(nullif(metadata->>'review_id',''),id::text) END AS record_identity
+      FROM scoped
+    ) keyed
+    ORDER BY source,record_scope,record_identity,
+      CASE WHEN NOT $4::boolean THEN published_at END DESC NULLS LAST,captured_at DESC,id
   ), unique_records AS (
-    SELECT DISTINCT ON (source,coalesce(product,source_connection_id::text),content_sha256) *
-    FROM revisions ORDER BY source,coalesce(product,source_connection_id::text),content_sha256,analyzed DESC,captured_at DESC,id
+    SELECT DISTINCT ON (source,record_scope,CASE WHEN $4::boolean THEN id::text ELSE content_sha256 END) *
+    FROM revisions ORDER BY source,record_scope,CASE WHEN $4::boolean THEN id::text ELSE content_sha256 END,
+      analyzed DESC,captured_at DESC,id
+  ), selected AS (
+    SELECT * FROM unique_records ORDER BY captured_at DESC,id LIMIT $3
   )
-  SELECT r.id,r.title,r.text,r.url,r.source,r.metadata,r.summary,r.extraction,r.analyzed,l.metadata AS market
-    FROM unique_records r LEFT JOIN listing l ON l.source=r.source AND l.product=r.product
+  SELECT r.id,r.title,r.text,r.url,r.source,r.metadata,r.summary,r.extraction,r.analyzed,l.metadata AS market,
+      CASE WHEN octet_length(mapped.record::text)<=16384 THEN mapped.record END AS record,
+      coalesce(octet_length(mapped.record::text)>16384,false) AS record_oversize
+    FROM selected r LEFT JOIN listing l ON l.source=r.source AND l.product=r.product
       AND l.country IS NOT DISTINCT FROM r.metadata->>'country'
-    ORDER BY r.captured_at DESC,r.id LIMIT $3`,[workspaceId,projectId,maximum+1]);
+    LEFT JOIN research.artifacts a ON $4::boolean AND a.id=r.id AND a.workspace_id=$1 AND a.project_id=$2
+    LEFT JOIN LATERAL (
+      SELECT jsonb_object_agg(field->>'as', a.inline_payload #> string_to_array(field->>'path','.')) AS record
+      FROM jsonb_array_elements($5::jsonb) AS field
+    ) mapped ON $4::boolean
+    ORDER BY r.captured_at DESC,r.id`,[workspaceId,projectId,maximum+1,projected,JSON.stringify(fields)]);
   const truncated=rows.length>maximum;
   const dataset:Row[]=rows.slice(0,maximum).map(r=>{
+    if (r.record_oversize) throw new Error("dataset_source_fields_too_large");
     const review=readReviewEvidence(r.extraction);
     const market=r.market??r.metadata;
     const product=r.metadata.package_id??r.metadata.track_id??null;
@@ -153,6 +178,7 @@ export async function loadProjectDataset(client:QueryClient,workspaceId:string,p
     const extraction=review ?? (custom?.success&&JSON.stringify(custom.data).length<=8000?custom.data:null);
     return {id:r.id,title:r.title,text:r.text??null,source:r.source,url:r.url,summary:r.summary?.slice(0,1000)??null,
       analyzed:r.analyzed,product,app,review:review??null,extraction,
+      ...(projected ? { record: r.record } : {}),
       metadata:r.metadata,market:{rating:market.app_rating??market.rating??null,
         ratingCount:market.app_rating_count??market.rating_count??null,
         downloadsLowerBound:r.source==="google-play"?(market.downloads_lower_bound??null):null,
@@ -214,7 +240,9 @@ export async function finishDatasetStage(client:QueryClient,s:Stage,inputCount:n
       aiUnlabeled:classifications.filter(v=>v&&typeof v==="object"&&!Array.isArray(v)&&v.status==="succeeded"&&v.values&&typeof v.values==="object"&&!Array.isArray(v.values)&&Object.values(v.values).every(x=>x===null)).length}:{}),
     sample:output.slice(0,3).map(r=>r.group?{group:r.group,count:r.count,evidenceIds:r.evidenceIds, ...(r.ai?{ai:r.ai}:{})}:
       {title:r.title,source:r.source,app:r.app,product:r.product,market:r.market,review:r.review,
-      extraction:JSON.stringify(r.extraction??null).length<=2000?r.extraction:null, ...(r.ai?{ai:r.ai}:{}),evidenceIds:r.evidenceIds}),
+      extraction:JSON.stringify(r.extraction??null).length<=2000?r.extraction:null,
+      ...(r.record && JSON.stringify(r.record).length <= 2000 ? { record: r.record } : {}),
+      ...(r.ai?{ai:r.ai}:{}),evidenceIds:r.evidenceIds}),
     ...(s.integration ? { integration: { id: s.integration.id, recordCount: output.length, delivered: 0 } } : {}),
     actions:s.outputs.map(action=>({action,recordCount:output.length,status:"preview-only"}))}};
 }

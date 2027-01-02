@@ -5,21 +5,21 @@ import { datasetDefinition, previewDatasetWorkflow, type Row } from "../src/data
 import { deliverDatasetBatch, deliverDatasetRecord, saveDatasetIntegrationInput, validDatasetIntegrations } from "../src/dataset-integrations.js";
 
 const id = "ff7fd217-3bfd-4034-bcc1-0f0297f07384";
-const integration = { id, revision: 1, fields: ["product", "market.rating", "market.downloadsLowerBound"] };
+const integration = { id, revision: 1, fields: ["id", "record.score", "record.quantity"] };
 const stage = (id: string, input: string, conditions: unknown[]) => ({
   id, input, name: id, rules: { match: "all", conditions }, groupBy: [], outputs: [], integration,
 });
 const baseline = stage("baseline", "project", []);
 const extra = stage("evidence", "baseline", [
-  { field: "market.rating", operator: "lessThan", value: 3.5 },
-  { field: "market.downloadsLowerBound", operator: "greaterThan", value: 200_000 },
-  { field: "featureRequest", operator: "equals", value: true },
+  { field: "record.score", operator: "lessThan", value: 8 },
+  { field: "record.quantity", operator: "greaterThan", value: 100 },
+  { field: "approved", operator: "equals", value: true },
 ]);
 const rows: Row[] = [
-  { product: "match", market: { rating: 3.4, downloadsLowerBound: 500_000 }, featureRequest: true },
-  { product: "rating-edge", market: { rating: 3.5, downloadsLowerBound: 500_000 }, featureRequest: true },
-  { product: "unknown-downloads", market: { rating: 3.4, downloadsLowerBound: null }, featureRequest: true },
-  { product: "no-review" },
+  { id: "match", record: { score: 7, quantity: 125 }, approved: true },
+  { id: "score-edge", record: { score: 8, quantity: 125 }, approved: true },
+  { id: "unknown-quantity", record: { score: 7, quantity: null }, approved: true },
+  { id: "no-measurement" },
 ];
 
 test("preview retains all baseline inputs and only matching evidence without deliveries", async () => {
@@ -28,7 +28,7 @@ test("preview retains all baseline inputs and only matching evidence without del
   assert.deepEqual(preview.stages.map(item => item.integration), [
     { id, recordCount: 4, delivered: 0 }, { id, recordCount: 1, delivered: 0 },
   ]);
-  assert.deepEqual(preview.stages[1]?.sample.map(sample => "product" in sample ? sample.product : null), ["match"]);
+  assert.deepEqual(preview.stages[1]?.sample.map(sample => "record" in sample && sample.record ? sample.record : null), [{ score: 7, quantity: 125 }]);
 });
 
 test("only selected paths are sent, missing values are null, and retries keep the same key", async () => {
@@ -38,7 +38,7 @@ test("only selected paths are sent, missing values are null, and retries keep th
     assert.equal(url.hostname, "receiver.example.net");
     assert.deepEqual(input, {
       runId: "run", stageId: "baseline",
-      record: { product: "no-review", "market.rating": null, "market.downloadsLowerBound": null },
+      record: { id: "no-measurement", "record.score": null, "record.quantity": null },
     });
     keys.push(key);
     return { accepted: keys.length > 1 };

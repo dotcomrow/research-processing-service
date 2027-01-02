@@ -94,11 +94,9 @@ workflows until the owner selects its current version.
 
 The receiver owns its authorization and downstream database credentials. Signal
 accepts public HTTPS URLs and does not accept credentials in URLs. When a
-receiver writes to a database, it can use the stage ID to route listing,
-review, and evidence records; use stable store, app, territory and review IDs
-for upserts across distinct runs. This uses the existing dataset input and its
-2,000-record limit. Full catalog coverage depends on a complete authorized
-input feed and a separate catalog traversal process.
+receiver writes to a database, it can use the stage ID to route
+records and stable source identities to upsert across distinct runs. The existing
+dataset input handles up to 2,000 project records per evaluation.
 
 ### Workflow starts, lists, and configuration
 
@@ -116,3 +114,14 @@ Importable JSON uses `kind: "signal.dataset-workflow"`, `version: 1`, a name,
 schedule, definition, and optional named integration bindings. Import validates
 and loads a draft. A named binding resolves to an enabled integration in the
 owner's workspace and release channel. Saving and running remain explicit.
+
+### Map structured source fields
+
+Set `definition.sourceFields` to a list of mappings such as
+`[{ "path": "attributes.status", "as": "status" }]`. Signal makes the value
+available as `record.status` for rules, AI inputs, grouping, and integrations.
+The path addresses the stored inline JSON for each record in the project. The
+structured input preserves distinct external identities even when bodies are
+identical and chooses the latest capture of each identity. Missing paths
+resolve to null. The combined projection for any record is limited to 16 KiB;
+the run reports an initialization error if a projection exceeds that limit.

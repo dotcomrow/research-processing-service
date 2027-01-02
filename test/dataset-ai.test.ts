@@ -311,8 +311,8 @@ const projectId = "44444444-4444-4444-8444-444444444444";
 const key = { id: originId, workspaceId, channel: "preview" } as const;
 
 const ruleStage = {
-  id: "rules", name: "Rating rules", input: "project", rules: {
-    match: "all", conditions: [{ field: "rating", operator: "lessThan", value: 3.5 }],
+  id: "rules", name: "Score rules", input: "project", rules: {
+    match: "all", conditions: [{ field: "score", operator: "lessThan", value: 8 }],
   },
   groupBy: [], outputs: [],
 };
@@ -322,12 +322,12 @@ const definition = datasetDefinition.parse({
   version: 1, stages: [ruleStage, rejectedStage],
   then: { workflowId: targetId, revision: 4, input: { source: "stage", stageId: "rules", list: "failed" } },
 });
-const rows: Row[] = [{ id: "match", rating: 3.4 }, { id: "equal", rating: 3.5 }, { id: "unknown", rating: null }];
+const rows: Row[] = [{ id: "match", score: 7 }, { id: "equal", score: 8 }, { id: "unknown", score: null }];
 
 test("configurations validate reusable integration bindings without saving or dispatching", () => {
   const configuration = {
     kind: "signal.dataset-workflow", version: 1, name: "Portable workflow", schedule: "manual", definition,
-    integrationBindings: [{ stageId: "review", name: "Catalog writer", fields: ["id", "rating"] }],
+    integrationBindings: [{ stageId: "review", name: "Sample receiver", fields: ["id", "score"] }],
   };
   assert.equal(datasetConfiguration.safeParse(configuration).success, true);
   assert.equal(datasetConfiguration.safeParse({ ...configuration, integrationBindings: [

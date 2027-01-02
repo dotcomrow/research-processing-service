@@ -214,7 +214,15 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
       return result;
     }
     if (route.operation === "dataset-results") return readDatasetResults(client,workspace,principal,channel,datasetResultsInput.parse(payload));
-    if (route.operation === "dataset-preview") return previewProjectDataset(client, workspace, datasetPreviewInput.parse(payload).definition);
+    if (route.operation === "dataset-preview") {
+      try { return await previewProjectDataset(client, workspace, datasetPreviewInput.parse(payload).definition); }
+      catch (error) {
+        if (error instanceof Error && error.message === "dataset_source_fields_too_large") {
+          throw new UserError("A record exceeds the structured source field size limit. Select fewer or smaller fields.");
+        }
+        throw error;
+      }
+    }
     if (route.operation === "dataset-save") {
       const input = datasetSaveInput.parse(payload);
       if (!await validDatasetIntegrations(client, workspace.workspaceId, principal, channel, input.definition)) {

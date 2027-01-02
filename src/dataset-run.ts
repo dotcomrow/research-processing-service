@@ -195,10 +195,10 @@ async function claim(k:DatasetRunKey):Promise<Claim|undefined>{
     const previous = f.run_state;
     const checkpoint = previous && (f.run_status === "running" || previous.delivery?.error ||
       (f.run_status === "queued" && previous.origin)) ? previous : null;
-    const state: RunState = checkpoint ?? await loadProjectDataset(client, k.workspaceId, f.project_id)
+    const state: RunState = checkpoint ?? await loadProjectDataset(client, k.workspaceId, f.project_id, definition.sourceFields)
       .then(r => initializeRun(r.dataset, r.truncated));
     if (state.origin?.loadTargetProject) {
-      const { dataset, truncated } = await loadProjectDataset(client, k.workspaceId, f.project_id);
+      const { dataset, truncated } = await loadProjectDataset(client, k.workspaceId, f.project_id, definition.sourceFields);
       state.datasets.project = dataset;
       state.truncated = truncated;
       delete state.origin.loadTargetProject;
@@ -358,9 +358,10 @@ export async function advanceDatasetRuns(channel:SignalReleaseChannel){
       if (delivering) continue;
       if(c){const code=datasetFailureCode(error);await complete(k,c,c.state,["ai_call_budget_exhausted","dataset_run_deadline"].includes(code)?code:"dataset_run_failed");}
       else await withWorkspace(workspaceId,client=>client.query(
-        `UPDATE research.dataset_workflows SET run_status='failed',run_requested=false,last_error='dataset_initialization_failed',
+        `UPDATE research.dataset_workflows SET run_status='failed',run_requested=false,last_error=$4,
         next_run_at=CASE WHEN schedule='manual' THEN NULL ELSE now()+interval '1 hour' END
-        WHERE id=$1 AND workspace_id=$2 AND release_channel=$3 AND (run_lease_until IS NULL OR run_lease_until<=now())`,[id,workspaceId,channel]));
+        WHERE id=$1 AND workspace_id=$2 AND release_channel=$3 AND (run_lease_until IS NULL OR run_lease_until<=now())`,[id,workspaceId,channel,error instanceof Error && error.message === "dataset_source_fields_too_large"
+          ? error.message : "dataset_initialization_failed"]));
     }
   }
 }

@@ -2,7 +2,7 @@ import type { PoolClient } from "pg";
 import { z } from "zod";
 
 import { type SignalReleaseChannel } from "./signal-answer.js";
-import { datasetDefinition, loadProjectDataset, previewDatasetWorkflow } from "./dataset-workflow.js";
+import { datasetDefinition, loadProjectDataset, previewDatasetWorkflow, type DatasetDefinition } from "./dataset-workflow.js";
 
 type Scope={workspaceId:string;projectId:string};
 const schedule=z.enum(["manual","daily","weekly"]);
@@ -32,10 +32,10 @@ export async function saveDatasetWorkflow(client:PoolClient,scope:Scope,principa
     input.revision===0?values:[...values,input.revision]);
   return workflow;
 }
-export async function previewProjectDataset(client:PoolClient,scope:Scope,definition:unknown){
+export async function previewProjectDataset(client:PoolClient,scope:Scope,definition:DatasetDefinition){
   // A preview never sends anything. Bound database work as well as returned rows.
   await client.query("SET LOCAL statement_timeout='20s'");
-  const {dataset,truncated}=await loadProjectDataset(client,scope.workspaceId,scope.projectId);
+  const {dataset,truncated}=await loadProjectDataset(client,scope.workspaceId,scope.projectId,definition.sourceFields);
   return previewDatasetWorkflow(client,definition,dataset,truncated);
 }
 export async function queueDatasetRun(client:PoolClient,scope:Scope,principal:string,channel:SignalReleaseChannel,revision:number){
@@ -54,7 +54,7 @@ export async function readDatasetResults(client:PoolClient,scope:Scope,principal
   const {rows:[result]}=await client.query<{total:number;records:unknown}>(
     `SELECT jsonb_array_length(run_state->'datasets'->($5::text)) AS total,
        (SELECT coalesce(jsonb_agg(jsonb_build_object('id',r->'id','title',r->'title','app',r->'app',
-          'source',r->'source','text',left(r->>'text',2400),'evidenceIds',r->'evidenceIds','ai',r->'ai','group',r->'group','count',r->'count')),'[]'::jsonb)
+          'source',r->'source','record',r->'record','text',left(r->>'text',2400),'evidenceIds',r->'evidenceIds','ai',r->'ai','group',r->'group','count',r->'count')),'[]'::jsonb)
         FROM (SELECT value AS r FROM jsonb_array_elements(run_state->'datasets'->($5::text)) OFFSET $6 LIMIT 10) page) AS records
       FROM research.dataset_workflows WHERE workspace_id=$1 AND project_id=$2 AND principal_id=$3 AND release_channel=$4
         AND run_status='succeeded' AND jsonb_typeof(run_state->'datasets'->($5::text))='array' AND $5::text<>'project'`,

@@ -66,11 +66,11 @@ test("project dataset excludes other workspaces, deduplicates reviews, and uses 
  const db=new PGlite(); t.after(()=>db.close());
  await db.exec(`CREATE SCHEMA research;
  CREATE TABLE research.source_connections(id text,workspace_id text,source_type_key text);
- CREATE TABLE research.artifacts(id text,workspace_id text,project_id text,source_connection_id text,title text,canonical_url text,source_metadata jsonb,content_sha256 text,captured_at int,published_at int,deleted_at int,body_text text);
+ CREATE TABLE research.artifacts(id text,workspace_id text,project_id text,source_connection_id text,title text,canonical_url text,source_metadata jsonb,content_sha256 text,captured_at int,published_at int,deleted_at int,body_text text,source_external_id text,inline_payload jsonb);
  CREATE TABLE research.artifact_analyses(id text,artifact_id text,workspace_id text,project_id text,analysis_type text,summary_text text,result jsonb,created_at int);
  INSERT INTO research.source_connections VALUES ('s','w','google-play'),('s2','other','google-play');`);
  const insert=async(id:string,space:string,project:string,meta:object,digest:string,time:number)=>db.query(
-  "INSERT INTO research.artifacts VALUES ($1,$2,$3,$4,$1,'https://fixture.invalid',$5,$6,$7,$7,NULL,NULL)",
+  "INSERT INTO research.artifacts VALUES ($1,$2,$3,$4,$1,'https://fixture.invalid',$5,$6,$7,$7,NULL,NULL,NULL,NULL)",
   [id,space,project,space==="w"?"s":"s2",JSON.stringify(meta),digest,time]);
  const common={package_id:"com.example.app",country:"us",app_name:"App"};
  await insert("old","w","p",{...common,record_kind:"listing",rating:4.1,downloads_lower_bound:500000},"l1",1);
@@ -84,4 +84,45 @@ test("project dataset excludes other workspaces, deduplicates reviews, and uses 
  assert.deepEqual(result.dataset.map(r=>r.id),["r3","new"]);
  assert.equal((result.dataset[0]?.market as {downloadsLowerBound:number}).downloadsLowerBound,1e6);
  assert.equal((result.dataset[0]?.market as {rating:number}).rating,3);
+});
+
+test("configured source fields preserve external identities, values, and workspace boundaries", async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  const client = db as unknown as Parameters<typeof loadProjectDataset>[0];
+  await db.exec(`
+    CREATE SCHEMA research;
+    CREATE TABLE research.source_connections(id text,workspace_id text,source_type_key text);
+    CREATE TABLE research.artifacts(id text,workspace_id text,project_id text,source_connection_id text,title text,
+      canonical_url text,source_metadata jsonb,content_sha256 text,captured_at int,published_at int,
+      deleted_at int,body_text text,source_external_id text,inline_payload jsonb);
+    CREATE TABLE research.artifact_analyses(id text,artifact_id text,workspace_id text,project_id text,analysis_type text,
+      summary_text text,result jsonb,created_at int);
+    INSERT INTO research.source_connections VALUES ('local','w','public-api'),('foreign','other','public-api');
+  `);
+  async function insert(id: string, workspace: string, external: string, hash: string, capture: number, payload: object) {
+    await db.query(
+      `INSERT INTO research.artifacts VALUES
+       ($1,$2,'p',$3,$1,NULL,'{}'::jsonb,$4,$5,NULL,NULL,'same text',$6,$7::jsonb)`,
+      [id, workspace, workspace === "w" ? "local" : "foreign", hash, capture,
+        external + "#sha256=" + hash.repeat(64), JSON.stringify(payload)],
+    );
+  }
+  await insert("old", "w", "a", "a", 1, { attributes: { score: 1, label: "private field" } });
+  await insert("current", "w", "a", "b", 2, { attributes: { score: 4 }, regions: [{ code: "west" }] });
+  await insert("same-body", "w", "b", "b", 3, { attributes: { score: 6 } });
+  await insert("foreign", "other", "c", "b", 4, { attributes: { score: 7 } });
+  const mapping = [
+    { path: "attributes.score", as: "score" },
+    { path: "regions.0.code", as: "region" },
+  ];
+  const result = await loadProjectDataset(client, "w", "p", mapping);
+  assert.deepEqual(result.dataset.map(row => [row.id, row.record]), [
+    ["same-body", { score: 6, region: null }],
+    ["current", { score: 4, region: "west" }],
+  ]);
+  const legacy = await loadProjectDataset(client, "w", "p");
+  assert(legacy.dataset.every(row => !Object.hasOwn(row, "record")));
+  await insert("oversized", "w", "d", "c", 6, { attributes: { score: "x".repeat(17_000) } });
+  await assert.rejects(loadProjectDataset(client, "w", "p", mapping), /dataset_source_fields_too_large/);
 });
