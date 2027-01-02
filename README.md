@@ -73,3 +73,55 @@ Run `npm test` to exercise SQL against embedded PostgreSQL and verify tenant iso
 Original work in this repository is licensed under the
 [GNU Affero General Public License, version 3 only](LICENSE) (`AGPL-3.0-only`).
 Third-party materials and files with separate license notices retain their own terms.
+
+## Dataset workflow integrations
+
+Create an enabled HTTPS receiver in Signal's dataset workflow editor and attach
+it to a stage with **Run Integration**. Integrations belong to the signed-in
+owner, workspace, and release channel. Choose the output paths to send from
+each record. The worker sends one JSON POST per record with `runId`, `stageId`,
+and a `record` object keyed by the selected paths. Paths with no value are
+sent as null. Previews only show how many records would be sent.
+
+The receiver must make its write idempotent using the HTTPS `Idempotency-Key`
+header, and return a successful HTTP response with JSON `{"accepted":true}`
+only after the write has been committed. The worker pauses on an unsuccessful
+delivery. Resume from Signal to replay from the last acknowledged record with
+the same keys. A lease can expire before the worker checkpoints its last
+receipts, so a receiver must acknowledge previously accepted keys again.
+Editing or disabling an integration invalidates its selection in saved
+workflows until the owner selects its current version.
+
+The receiver owns its authorization and downstream database credentials. Signal
+accepts public HTTPS URLs and does not accept credentials in URLs. When a
+receiver writes to a database, it can use the stage ID to route
+records and stable source identities to upsert across distinct runs. The existing
+dataset input handles up to 2,000 project records per evaluation.
+
+### Workflow starts, lists, and configuration
+
+The editor can start runs manually, daily, weekly, or as a continuation of a
+workflow in another project owned by the same user in the same workspace and
+release channel. A stage consumes the original input, the processed output of
+an earlier stage, or the original records that failed that earlier stage's
+rules. A workflow can finish by starting another saved workflow with an input
+or stage list, or by using the next workflow's own project data. The selected
+revision must remain current. The worker queues the continuation in the same
+database transaction as parent completion, waits for a busy target rather than
+overwriting its pending run, and checks lineage for cycles.
+
+Importable JSON uses `kind: "signal.dataset-workflow"`, `version: 1`, a name,
+schedule, definition, and optional named integration bindings. Import validates
+and loads a draft. A named binding resolves to an enabled integration in the
+owner's workspace and release channel. Saving and running remain explicit.
+
+### Map structured source fields
+
+Set `definition.sourceFields` to a list of mappings such as
+`[{ "path": "attributes.status", "as": "status" }]`. Signal makes the value
+available as `record.status` for rules, AI inputs, grouping, and integrations.
+The path addresses the stored inline JSON for each record in the project. The
+structured input preserves distinct external identities even when bodies are
+identical and chooses the latest capture of each identity. Missing paths
+resolve to null. The combined projection for any record is limited to 16 KiB;
+the run reports an initialization error if a projection exceeds that limit.

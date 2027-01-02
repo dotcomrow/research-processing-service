@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { PoolClient } from "pg";
 import { PGlite } from "@electric-sql/pglite";
 import { aiDefinition, inferDatasetBatch, inferDatasetBatchPartial, failedDatasetBatch, type Infer } from "../src/dataset-ai.js";
-import { datasetDefinition, type Row } from "../src/dataset-workflow.js";
+import { datasetConfiguration, datasetDefinition, previewDatasetWorkflow, selectDataset, type Row } from "../src/dataset-workflow.js";
 process.env.DB_HOST ??= "localhost";
 process.env.DB_USER ??= "fixture";
 process.env.DB_PASSWORD ??= "";
 process.env.KAFKA_BROKERS ??= "localhost:9092";
-const { initializeRun, stepDatasetRun, summarizeRun, progress, datasetFailureCode }=await import("../src/dataset-run.js");
+const { initializeRun, stepDatasetRun, summarizeRun, progress, datasetFailureCode, queueDatasetHandoff }=await import("../src/dataset-run.js");
 const ai=aiDefinition.parse({model:"qwen3:14b",instruction:"Classify the text",inputFields:["text"],batchSize:5,requireEvidence:true,
   fields:[{name:"stance",type:"enum",values:["problem","benefit"]},{name:"issue",type:"enum",values:["auth","schedule","none"]}]});
 function mock(body:Record<string,unknown>){
@@ -301,4 +302,89 @@ test("empty input cannot erase readable siblings in span mode",async()=>{
   });
   assert.deepEqual(result.map(r=>r.row.id),["a","b","c"]);
   assert.deepEqual(result.map(r=>r.failure),[undefined,"missing_input",undefined]);
+});
+
+const workspaceId = "11111111-1111-4111-8111-111111111111";
+const originId = "22222222-2222-4222-8222-222222222222";
+const targetId = "33333333-3333-4333-8333-333333333333";
+const projectId = "44444444-4444-4444-8444-444444444444";
+const key = { id: originId, workspaceId, channel: "preview" } as const;
+
+const ruleStage = {
+  id: "rules", name: "Score rules", input: "project", rules: {
+    match: "all", conditions: [{ field: "score", operator: "lessThan", value: 8 }],
+  },
+  groupBy: [], outputs: [],
+};
+const rejectedStage = { id: "review", name: "Inspect failed rules", input: "rules", inputList: "failed",
+  rules: { match: "all", conditions: [] }, groupBy: [], outputs: [] };
+const definition = datasetDefinition.parse({
+  version: 1, stages: [ruleStage, rejectedStage],
+  then: { workflowId: targetId, revision: 4, input: { source: "stage", stageId: "rules", list: "failed" } },
+});
+const rows: Row[] = [{ id: "match", score: 7 }, { id: "equal", score: 8 }, { id: "unknown", score: null }];
+
+test("configurations validate reusable integration bindings without saving or dispatching", () => {
+  const configuration = {
+    kind: "signal.dataset-workflow", version: 1, name: "Portable workflow", schedule: "manual", definition,
+    integrationBindings: [{ stageId: "review", name: "Sample receiver", fields: ["id", "score"] }],
+  };
+  assert.equal(datasetConfiguration.safeParse(configuration).success, true);
+  assert.equal(datasetConfiguration.safeParse({ ...configuration, integrationBindings: [
+    ...configuration.integrationBindings, { stageId: "missing", name: "Example", fields: ["id"] },
+  ] }).success, false);
+  assert.equal(datasetConfiguration.safeParse({
+    ...configuration, schedule: "daily", definition: { ...definition, trigger: "workflow" },
+  }).success, false);
+});
+
+test("preview and checkpointed runtime route failed rules to their own list", async () => {
+  const client = { query: () => assert.fail("this workflow should not query or dispatch") };
+  const preview = await previewDatasetWorkflow(client, definition, rows);
+  assert.deepEqual(preview.stages.map(s => [s.id, s.matchedCount, s.failedCount]), [["rules", 1, 2], ["review", 2, 0]]);
+  assert.deepEqual(preview.handoff, { status: "preview-only", recordCount: 2 });
+  const state = initializeRun(rows, false);
+  const infer = async () => assert.fail("this workflow does not use AI");
+  await stepDatasetRun(client, definition, state, infer);
+  await stepDatasetRun(client, definition, state, infer);
+  assert.equal(state.stageIndex, 2);
+  assert.deepEqual(selectDataset(definition, state.datasets, "rules"), rows.slice(0, 1));
+  assert.deepEqual(selectDataset(definition, state.datasets, "review"), rows.slice(1));
+});
+
+test("a handoff waits for a busy target, queues the selected list, and preserves lineage", async t => {
+  const db = new PGlite();
+  t.after(() => db.close());
+  const client = db as unknown as PoolClient;
+  await db.exec(`
+    CREATE SCHEMA research;
+    CREATE TABLE research.projects (id uuid, workspace_id uuid, status text);
+    CREATE TABLE research.dataset_workflows (
+      id uuid PRIMARY KEY, workspace_id uuid, project_id uuid, release_channel text, principal_id text, definition jsonb,
+      revision int, run_status text, run_requested boolean, run_lease_until timestamptz, last_error text, run_state jsonb,
+      run_progress jsonb, updated_at timestamptz, run_lease uuid
+    );
+  `);
+  await db.query("INSERT INTO research.projects VALUES ($1,$2,'active')", [projectId, workspaceId]);
+  await db.query(`INSERT INTO research.dataset_workflows
+    (id,workspace_id,project_id,release_channel,principal_id,definition,revision,run_status,run_requested)
+    VALUES ($1,$2,$3,'preview','owner','{"trigger":"workflow"}',4,'running',false)`, [targetId, workspaceId, projectId]);
+  const state = initializeRun(rows, false);
+  const noSql = { query: () => assert.fail("no SQL grouping expected") };
+  await stepDatasetRun(noSql, definition, state, async () => assert.fail("no AI expected"));
+  await stepDatasetRun(noSql, definition, state, async () => assert.fail("no AI expected"));
+  assert.deepEqual(await queueDatasetHandoff(client, key, "other-owner", definition, state), { status: "unavailable" });
+  assert.deepEqual(await queueDatasetHandoff(client, key, "owner", definition, state), { status: "waiting" });
+  await db.exec("UPDATE research.dataset_workflows SET run_status='idle'");
+  const queued = await queueDatasetHandoff(client, key, "owner", definition, state);
+  assert.deepEqual(queued, { status: "queued", recordCount: 2, workflowId: targetId });
+  const { rows: [result] } = await db.query<{ run_status: string; run_state: typeof state }>(
+    "SELECT run_status,run_state FROM research.dataset_workflows WHERE id=$1", [targetId],
+  );
+  assert.equal(result?.run_status, "queued");
+  assert.deepEqual(result?.run_state.datasets.project, rows.slice(1));
+  assert.deepEqual(result?.run_state.origin?.lineage, [originId]);
+  assert.deepEqual(await queueDatasetHandoff(client, key, "owner", definition, state), { status: "waiting" });
+  state.origin = { lineage: [targetId] };
+  assert.deepEqual(await queueDatasetHandoff(client, key, "owner", definition, state), { status: "loop" });
 });

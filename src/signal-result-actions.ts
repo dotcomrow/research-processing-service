@@ -14,7 +14,9 @@ import {
   readWorkflowSchema, saveApiWorkflow, saveApiWorkflowSchema, startGraphqlWorkflow, startWorkflowSchema,
 } from "./workflow-worker.js";
 import { previewNotification, pilotPipelineDefinition } from "./result-pipeline.js";
-import { datasetPreviewInput, datasetSaveInput, loadDatasetWorkflow, previewProjectDataset, saveDatasetWorkflow, queueDatasetRun, datasetResultsInput, readDatasetResults } from "./dataset-workflow-store.js";
+import { datasetConfiguration } from "./dataset-workflow.js";
+import { listDatasetHandoffTargets, validDatasetHandoff, datasetPreviewInput, datasetSaveInput, loadDatasetWorkflow, previewProjectDataset, saveDatasetWorkflow, queueDatasetRun, datasetResultsInput, readDatasetResults } from "./dataset-workflow-store.js";
+import { listDatasetIntegrations, saveDatasetIntegration, saveDatasetIntegrationInput, validDatasetIntegrations } from "./dataset-integrations.js";
 import { advanceDatasetRuns } from "./dataset-run.js";
 import { readReviewEvidence } from "./review-evidence.js";
 import { lockSignalWorkspaceAccess, type SignalReleaseChannel } from "./signal-answer.js";
@@ -41,7 +43,7 @@ const scopedRequest = z.object({
   integration: integrationIdentity.optional(),
   route: z.object({
     handler: z.string(),
-    operation: z.enum(["load", "save", "preview", "test", "api-save", "api-run", "api-run-status", "api-integration-workflows", "finding-load", "finding-save", "finding-run", "dataset-load", "dataset-save", "dataset-preview", "dataset-run", "dataset-results"]),
+    operation: z.enum(["load", "save", "preview", "test", "api-save", "api-run", "api-run-status", "api-integration-workflows", "finding-load", "finding-save", "finding-run", "dataset-load", "dataset-save", "dataset-preview", "dataset-run", "dataset-results", "dataset-integrations", "dataset-integration-save", "dataset-handoff-targets", "dataset-validate-configuration"]),
   }),
   options: z.object({ reply_topic: z.string(), expires_at: z.iso.datetime({ offset: true }) }),
   payload: z.record(z.string(), z.unknown()),
@@ -173,12 +175,63 @@ export async function handleSignalResultRequest(channel: SignalReleaseChannel, e
     const project = await client.query("SELECT 1 FROM research.projects WHERE id=$1 AND workspace_id=$2 AND status='active'",
       [workspace.projectId, workspace.workspaceId]);
     if (!project.rowCount) throw new UserError("Select an active project.");
+    if (route.operation === "dataset-integrations") {
+      return { integrations: await listDatasetIntegrations(client, workspace.workspaceId, principal, channel) };
+    }
+    if (route.operation === "dataset-integration-save") {
+      const input = saveDatasetIntegrationInput.parse(payload);
+      // Serialize edits and creation for this owner to keep the integration limit consistent.
+      await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [JSON.stringify(["dataset-integrations", workspace.workspaceId, principal, channel])]);
+      let integration;
+      try {
+        integration = await saveDatasetIntegration(client, workspace.workspaceId, principal, channel, input);
+      } catch (error) {
+        if ((error as { code?: string }).code !== "23505") throw error;
+        throw new UserError("The integration name is already in use.");
+      }
+      if (!integration) throw new UserError("The integration name is already in use, the integration list is full, or the saved integration changed.");
+      return { integration };
+    }
+    if (route.operation === "dataset-handoff-targets") {
+      return { workflows: await listDatasetHandoffTargets(client, workspace, principal, channel) };
+    }
+    if (route.operation === "dataset-validate-configuration") {
+      const configuration = datasetConfiguration.safeParse(payload.configuration);
+      if (!configuration.success) {
+        const issue = configuration.error.issues[0];
+        throw new UserError(issue ? `${issue.path.join(".") || "Configuration"} — ${issue.message}` : "Invalid workflow configuration.");
+      }
+      return { configuration: configuration.data };
+    }
     if (route.operation === "dataset-load") return loadDatasetWorkflow(client, workspace, principal, channel);
-    if (route.operation === "dataset-run") return queueDatasetRun(client,workspace,principal,channel,z.number().int().positive().parse(payload.revision));
+    if (route.operation === "dataset-run") {
+      const result = await queueDatasetRun(client, workspace, principal, channel, z.number().int().positive().parse(payload.revision));
+      if (result.datasetWorkflow?.definition && (result.datasetWorkflow.definition as { trigger?: string }).trigger === "workflow" &&
+          !["queued", "running"].includes(result.datasetWorkflow.run_status)) {
+        throw new UserError("This workflow starts after another workflow finishes.");
+      }
+      return result;
+    }
     if (route.operation === "dataset-results") return readDatasetResults(client,workspace,principal,channel,datasetResultsInput.parse(payload));
-    if (route.operation === "dataset-preview") return previewProjectDataset(client, workspace, datasetPreviewInput.parse(payload).definition);
+    if (route.operation === "dataset-preview") {
+      try { return await previewProjectDataset(client, workspace, datasetPreviewInput.parse(payload).definition); }
+      catch (error) {
+        if (error instanceof Error && error.message === "dataset_source_fields_too_large") {
+          throw new UserError("A record exceeds the structured source field size limit. Select fewer or smaller fields.");
+        }
+        throw error;
+      }
+    }
     if (route.operation === "dataset-save") {
-      const saved = await saveDatasetWorkflow(client, workspace, principal, channel, datasetSaveInput.parse(payload));
+      const input = datasetSaveInput.parse(payload);
+      if (!await validDatasetIntegrations(client, workspace.workspaceId, principal, channel, input.definition)) {
+        throw new UserError("Select a current, enabled integration for each Run Integration step.");
+      }
+      if (input.definition.then && !await validDatasetHandoff(client, workspace, principal, channel, input.definition.then)) {
+        throw new UserError("Choose a current workflow that accepts input from another workflow.");
+      }
+      const saved = await saveDatasetWorkflow(client, workspace, principal, channel, input);
       if (!saved) throw new UserError("This workflow changed. Reload before saving.");
       return { datasetWorkflow: saved };
     }
