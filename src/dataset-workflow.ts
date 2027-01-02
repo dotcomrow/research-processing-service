@@ -17,8 +17,9 @@ const rule = z.discriminatedUnion("operator",[
   z.strictObject({field:path,operator:z.literal("contains"),value:z.string().min(1).max(500)}),
   z.strictObject({field:path,operator:z.enum(["atLeast","atMost","greaterThan","lessThan"]),value:z.number()}),
 ]);
+const integrationFields = z.array(path).min(1).max(16).refine(fields => new Set(fields).size === fields.length);
 export const stage = z.strictObject({
-  id, name:z.string().trim().min(1).max(100), input:id,
+  id, name:z.string().trim().min(1).max(100), input:id, inputList:z.enum(["passed","failed"]).optional(),
   rules:z.strictObject({match:z.enum(["all","any"]),conditions:z.array(rule).max(20)}),
   groupBy:z.array(z.strictObject({field:path,as:id})).max(5),
   ai:aiDefinition.optional(),
@@ -26,22 +27,63 @@ export const stage = z.strictObject({
   integration: z.strictObject({
     id: z.uuid(),
     revision: z.number().int().positive(),
-    fields: z.array(path).min(1).max(16).refine(fields => new Set(fields).size === fields.length),
+    fields: integrationFields,
   }).optional(),
+});
+export const datasetList = z.discriminatedUnion("source", [
+  z.strictObject({ source: z.literal("project") }),
+  z.strictObject({ source: z.literal("target-project") }),
+  z.strictObject({ source: z.literal("stage"), stageId: id, list: z.enum(["passed", "failed"]) }),
+]);
+const handoff = z.strictObject({
+  workflowId: z.uuid(),
+  revision: z.number().int().positive(),
+  input: datasetList,
 });
 export const datasetDefinition = z.strictObject({
   version:z.literal(1), maxAiCalls:z.number().int().min(1).max(600).optional(), maxRunMinutes:z.number().int().min(1).max(1440).optional(), stages:z.array(stage).min(1).max(12),
-}).superRefine(({stages},ctx)=>{
+  trigger: z.literal("workflow").optional(),
+  then: handoff.optional(),
+}).superRefine(({stages, then},ctx)=>{
   const seen=new Set(["project"]);
   for(const [i,s] of stages.entries()) {
     if(seen.has(s.id)||!seen.has(s.input)) ctx.addIssue({code:"custom",path:["stages",i],message:"Stage IDs must be unique and inputs must be the project or an earlier stage."});
+    if(s.input==="project" && s.inputList==="failed") ctx.addIssue({code:"custom",path:["stages",i,"inputList"],message:"Choose a stage to use its failed list."});
     if(s.ai&&s.groupBy.length)ctx.addIssue({code:"custom",path:["stages",i,"groupBy"],message:"Group AI output in a downstream stage."});
     if(new Set(s.groupBy.map(x=>x.as)).size!==s.groupBy.length) ctx.addIssue({code:"custom",path:["stages",i,"groupBy"],message:"Group aliases must be unique."});
     if(new Set(s.outputs).size!==s.outputs.length) ctx.addIssue({code:"custom",path:["stages",i,"outputs"],message:"Each output action may only appear once per stage."});
     seen.add(s.id);
   }
+  if (then?.input.source === "stage" && (then.input.stageId === "project" || !seen.has(then.input.stageId))) {
+    ctx.addIssue({code:"custom",path:["then","input"],message:"Choose the output of a configured step."});
+  }
 });
 export type DatasetDefinition=z.infer<typeof datasetDefinition>;
+export const datasetConfiguration = z.strictObject({
+  kind: z.literal("signal.dataset-workflow"),
+  version: z.literal(1),
+  name: z.string().trim().min(1).max(100),
+  schedule: z.enum(["manual","daily","weekly"]),
+  definition: datasetDefinition,
+  integrationBindings: z.array(z.strictObject({
+    stageId: id,
+    name: z.string().trim().min(1).max(100),
+    fields: integrationFields,
+  })).max(12).optional(),
+}).superRefine((config, ctx) => {
+  const stages = new Map(config.definition.stages.map(stage => [stage.id, stage]));
+  const seen = new Set<string>();
+  for (const binding of config.integrationBindings ?? []) {
+    const stage = stages.get(binding.stageId);
+    if (!stage || stage.integration || seen.has(binding.stageId)) {
+      ctx.addIssue({code:"custom",path:["integrationBindings"],message:"Each binding must identify a unique, unbound workflow stage."});
+    }
+    seen.add(binding.stageId);
+  }
+  if (config.schedule !== "manual" && config.definition.trigger === "workflow") {
+    ctx.addIssue({code:"custom",path:["schedule"],message:"A workflow-triggered workflow cannot have a schedule."});
+  }
+});
 type Rule=z.infer<typeof rule>;
 const get=(row:Row,field:string)=>readPath(row,field.split("."));
 function matches(row:Row,rule:Rule):boolean {
@@ -145,16 +187,29 @@ export async function groupRecords(client:QueryClient,rows:Row[],fields:z.infer<
 }
 
 export type Stage=z.infer<typeof stage>;
-export function filterDataset(s:Stage,input:Row[]){
-  return input.filter(row=>!s.rules.conditions.length||(s.rules.match==="all"
-    ?s.rules.conditions.every(rule=>matches(row,rule)):s.rules.conditions.some(rule=>matches(row,rule))));
+export function filterDataset(s:Stage,input:Row[],list: "passed" | "failed" = "passed"){
+  return input.filter(row=>{
+    const passed = !s.rules.conditions.length || (s.rules.match === "all"
+      ? s.rules.conditions.every(rule => matches(row, rule))
+      : s.rules.conditions.some(rule => matches(row, rule)));
+    return list === "passed" ? passed : !passed;
+  });
 }
+
+export function selectDataset(
+  definition: DatasetDefinition, datasets: Record<string, Row[]>, stageId: string, list: "passed" | "failed" = "passed",
+): Row[] {
+  if (list === "passed") return datasets[stageId]!;
+  const stage = definition.stages.find(step => step.id === stageId)!;
+  return filterDataset(stage, selectDataset(definition, datasets, stage.input, stage.inputList), "failed");
+}
+
 export async function finishDatasetStage(client:QueryClient,s:Stage,inputCount:number,matched:Row[]){
   const output=s.groupBy.length?await groupRecords(client,matched,s.groupBy):matched;
   const classifications= s.ai ? matched.map(r=>(r.ai as Record<string,Json>|undefined)?.[s.id]) : [];
   const failed=classifications.filter(v=>v&&typeof v==="object"&&!Array.isArray(v)&&v.status==="failed").length;
   // Do not aggregate failed classifications as valid AI evidence.
-  return {output,summary:{id:s.id,name:s.name,input:s.input,inputCount,matchedCount:matched.length,outputCount:output.length,
+  return {output,summary:{id:s.id,name:s.name,input:s.input,inputCount,matchedCount:matched.length,failedCount:inputCount-matched.length,outputCount:output.length,
     ...(s.ai?{aiSucceeded:matched.length-failed,aiFailed:failed,model:s.ai.model,
       aiUnlabeled:classifications.filter(v=>v&&typeof v==="object"&&!Array.isArray(v)&&v.status==="succeeded"&&v.values&&typeof v.values==="object"&&!Array.isArray(v.values)&&Object.values(v.values).every(x=>x===null)).length}:{}),
     sample:output.slice(0,3).map(r=>r.group?{group:r.group,count:r.count,evidenceIds:r.evidenceIds, ...(r.ai?{ai:r.ai}:{})}:
@@ -167,14 +222,20 @@ export async function previewDatasetWorkflow(client:QueryClient,definition:unkno
   const pipeline=datasetDefinition.parse(definition);
   if(pipeline.stages.some(s=>s.ai))throw new Error("Save and run AI workflows in the background.");
   if(source.length>maximum)throw new Error("Dataset exceeds preview limit");
-  const datasets=new Map<string,Row[]>([["project",source]]);
+  const datasets: Record<string, Row[]> = { project: source };
   const stages=[];
   for(const s of pipeline.stages){
-    const input=datasets.get(s.input)!;
+    const input=selectDataset(pipeline,datasets,s.input,s.inputList);
     const filtered=filterDataset(s,input);
     const {output,summary}=await finishDatasetStage(client,s,input.length,filtered);
-    datasets.set(s.id,output);
+    datasets[s.id]=output;
     stages.push(summary);
   }
-  return {inputCount:source.length,analyzedCount:source.filter(r=>r.analyzed===true).length,truncated,stages};
+  const input = pipeline.then?.input;
+  const handoff = input ? {
+    status: "preview-only",
+    recordCount: input.source === "project" ? source.length : input.source === "stage"
+      ? selectDataset(pipeline, datasets, input.stageId, input.list).length : null,
+  } : undefined;
+  return {inputCount:source.length,analyzedCount:source.filter(r=>r.analyzed===true).length,truncated,stages,handoff};
 }

@@ -99,3 +99,20 @@ review, and evidence records; use stable store, app, territory and review IDs
 for upserts across distinct runs. This uses the existing dataset input and its
 2,000-record limit. Full catalog coverage depends on a complete authorized
 input feed and a separate catalog traversal process.
+
+### Workflow starts, lists, and configuration
+
+The editor can start runs manually, daily, weekly, or as a continuation of a
+workflow in another project owned by the same user in the same workspace and
+release channel. A stage consumes the original input, the processed output of
+an earlier stage, or the original records that failed that earlier stage's
+rules. A workflow can finish by starting another saved workflow with an input
+or stage list, or by using the next workflow's own project data. The selected
+revision must remain current. The worker queues the continuation in the same
+database transaction as parent completion, waits for a busy target rather than
+overwriting its pending run, and checks lineage for cycles.
+
+Importable JSON uses `kind: "signal.dataset-workflow"`, `version: 1`, a name,
+schedule, definition, and optional named integration bindings. Import validates
+and loads a draft. A named binding resolves to an enabled integration in the
+owner's workspace and release channel. Saving and running remain explicit.

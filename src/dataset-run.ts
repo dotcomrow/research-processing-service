@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { PoolClient } from "pg";
-import { datasetDefinition, filterDataset, finishDatasetStage, loadProjectDataset, type DatasetDefinition, type Row } from "./dataset-workflow.js";
+import { datasetDefinition, filterDataset, finishDatasetStage, loadProjectDataset, selectDataset, type DatasetDefinition, type Row } from "./dataset-workflow.js";
 import { failedDatasetBatch, inferDatasetBatchPartial, type Infer } from "./dataset-ai.js";
 import { deliverDatasetBatch, loadDatasetIntegration, type DeliveryCheckpoint } from "./dataset-integrations.js";
 import { inferDataset } from "./ollama.js";
@@ -28,6 +28,7 @@ export type RunState={
   datasets:Record<string,Row[]>; working:Row[]|null; summaries:Summary[]; truncated:boolean;
   delivery?: DeliveryCheckpoint;
   deadlineStartedAt?: string;
+  origin?: { lineage: string[]; loadTargetProject?: true };
   lastBatchError?:BatchError;lastBatchElapsedMs?:number;stageMetrics?:AiMetrics;
 };
 const maxBytes=30*1024*1024;
@@ -71,7 +72,7 @@ export function progress(s:RunState,d:DatasetDefinition){
     processed: s.delivery.offset,
     total: s.datasets[stage.id]!.length,
   } : undefined;
-  const total=stage?(s.working?.length??filterDataset(stage,s.datasets[stage.input]!).length):0;
+  const total=stage?(s.working?.length??filterDataset(stage,selectDataset(d,s.datasets,stage.input,stage.inputList)).length):0;
   const counts={aiSucceeded:0,aiFailed:0,aiUnlabeled:0};
   if(stage?.ai){
     for(const row of (s.working??[]).slice(0,s.offset)){
@@ -97,7 +98,7 @@ export function progress(s:RunState,d:DatasetDefinition){
 export async function stepDatasetRun(client:Pick<PoolClient,"query">,d:DatasetDefinition,s:RunState,infer:Infer):Promise<RunState>{
   const stage=d.stages[s.stageIndex];
   if(!stage || s.delivery)return s;
-  const input=s.datasets[stage.input]!;
+  const input=selectDataset(d,s.datasets,stage.input,stage.inputList);
   if(!s.working)s.working=filterDataset(stage,input);
   if(stage.ai&&s.offset<s.working.length){
     if(s.calls>=callLimit(d))throw new Error("ai_call_budget_exhausted");
@@ -168,9 +169,9 @@ export async function stepDatasetRun(client:Pick<PoolClient,"query">,d:DatasetDe
   else s.stageIndex++;
   return s;
 }
-type Key={id:string;workspaceId:string;channel:SignalReleaseChannel};
+type DatasetRunKey={id:string;workspaceId:string;channel:SignalReleaseChannel};
 type Claim={definition:unknown;state:RunState;lease:string;principal:string;revision:number};
-async function claim(k:Key):Promise<Claim|undefined>{
+async function claim(k:DatasetRunKey):Promise<Claim|undefined>{
   return withWorkspace(k.workspaceId,async client=>{
     const {rows:[owner]}=await client.query<{principal_id:string}>(
       "SELECT principal_id FROM research.dataset_workflows WHERE id=$1 AND workspace_id=$2 AND release_channel=$3",[k.id,k.workspaceId,k.channel]);
@@ -191,10 +192,17 @@ async function claim(k:Key):Promise<Claim|undefined>{
     if(!f)return;
     const definition=datasetDefinition.parse(f.definition);
     await client.query("SET LOCAL statement_timeout='20s'");
-    const checkpoint = f.run_state && (f.run_status === "running" || f.run_state.delivery?.error)
-      ? f.run_state : null;
+    const previous = f.run_state;
+    const checkpoint = previous && (f.run_status === "running" || previous.delivery?.error ||
+      (f.run_status === "queued" && previous.origin)) ? previous : null;
     const state: RunState = checkpoint ?? await loadProjectDataset(client, k.workspaceId, f.project_id)
       .then(r => initializeRun(r.dataset, r.truncated));
+    if (state.origin?.loadTargetProject) {
+      const { dataset, truncated } = await loadProjectDataset(client, k.workspaceId, f.project_id);
+      state.datasets.project = dataset;
+      state.truncated = truncated;
+      delete state.origin.loadTargetProject;
+    }
     if (checkpoint && f.run_status !== "running") state.deadlineStartedAt = new Date().toISOString();
     const serialized=JSON.stringify(state);
     if(Buffer.byteLength(serialized)>maxBytes)throw new Error("dataset_storage_budget");
@@ -206,18 +214,37 @@ async function claim(k:Key):Promise<Claim|undefined>{
     return {definition,state,lease,principal:owner.principal_id,revision:f.revision};
   });
 }
-async function complete(k:Key,c:Claim,state:RunState,error:string|null){
+async function complete(k:DatasetRunKey,c:Claim,state:RunState,error:string|null){
   const def=datasetDefinition.parse(c.definition);
   const done=state.stageIndex>=def.stages.length;
   const serialized=JSON.stringify(state);
   if(Buffer.byteLength(serialized)>maxBytes)error="dataset_storage_budget";
-  const summary=JSON.stringify(summarizeRun(state));
-  if(Buffer.byteLength(summary)>250000)error="dataset_summary_budget";
+  const baseSummary = summarizeRun(state);
+  if(Buffer.byteLength(JSON.stringify(baseSummary))>249000)error="dataset_summary_budget";
   const keepDeliveryCheckpoint = error === "dataset_integration_delivery";
   await withWorkspace(k.workspaceId,async client=>{
     try{await lockSignalWorkspaceAccess(client,k.channel,k.workspaceId,c.principal);}
     catch(e){if(!(e instanceof WorkspaceUnavailable))throw e;
       await client.query("UPDATE research.dataset_workflows SET run_status='failed',run_state=NULL,run_progress=NULL,run_lease=NULL,run_lease_until=NULL,run_requested=false,schedule='manual',next_run_at=NULL,last_error='workspace_unavailable' WHERE id=$1 AND workspace_id=$2 AND run_lease=$3",[k.id,k.workspaceId,c.lease]);return;}
+    let handoff;
+    if (done && !error && def.then) {
+      const parent = await client.query(
+        `SELECT 1 FROM research.dataset_workflows WHERE id=$1 AND workspace_id=$2 AND
+         release_channel=$3 AND run_lease=$4 AND revision=$5 FOR UPDATE`,
+        [k.id, k.workspaceId, k.channel, c.lease, c.revision],
+      );
+      if (!parent.rowCount) return;
+      handoff = await queueDatasetHandoff(client, k, c.principal, def, state);
+      if (handoff.status === "waiting") {
+        await client.query(
+          `UPDATE research.dataset_workflows SET run_lease=NULL,run_lease_until=now()+interval '10 seconds',
+           run_progress=$2::jsonb,updated_at=now() WHERE id=$1`,
+          [k.id, JSON.stringify({ ...progress(state, def), handoff: handoff.status })],
+        );
+        return;
+      }
+    }
+    const summary = JSON.stringify({ ...baseSummary, handoff });
     await client.query(`UPDATE research.dataset_workflows SET run_state=CASE WHEN $6 THEN run_state ELSE $2::jsonb END,
       run_status=$3,run_progress=$4::jsonb,run_lease=NULL,run_lease_until=NULL,updated_at=now(),last_error=$5,
       last_run=CASE WHEN $3='succeeded' THEN $7::jsonb ELSE last_run END,
@@ -228,7 +255,44 @@ async function complete(k:Key,c:Claim,state:RunState,error:string|null){
     [k.id,error&&!keepDeliveryCheckpoint?null:serialized,error?"failed":done?"succeeded":"running",JSON.stringify(progress(state,def)),error,!!error&&!keepDeliveryCheckpoint,error?null:summary,k.workspaceId,k.channel,c.lease,c.revision]);
   });
 }
-async function advanceDelivery(k: Key, c: Claim, definition: DatasetDefinition) {
+export async function queueDatasetHandoff(
+  client: PoolClient, key: DatasetRunKey, principal: string, definition: DatasetDefinition, state: RunState,
+) {
+  const action = definition.then!;
+  const lineage = [...(state.origin?.lineage ?? []), key.id];
+  if (lineage.includes(action.workflowId) || lineage.length >= 8) return { status: "loop" as const };
+  const { rows: [target] } = await client.query<{ busy: boolean }>(
+    `SELECT (f.run_status IN ('running','queued') OR f.run_requested
+         OR coalesce(f.run_lease_until > now(),false) OR coalesce(f.last_error='dataset_integration_delivery',false)) AS busy
+       FROM research.dataset_workflows f JOIN research.projects p
+         ON p.id=f.project_id AND p.workspace_id=f.workspace_id AND p.status='active'
+       WHERE f.id=$1 AND f.workspace_id=$2 AND f.release_channel=$3 AND f.principal_id=$4 AND f.revision=$5
+         AND f.definition->>'trigger'='workflow'`,
+    [action.workflowId, key.workspaceId, key.channel, principal, action.revision],
+  );
+  if (!target) return { status: "unavailable" as const };
+  if (target.busy) return { status: "waiting" as const };
+  const { input } = action;
+  const rows = input.source === "stage" ? selectDataset(definition, state.datasets, input.stageId, input.list)
+    : input.source === "project" ? state.datasets.project! : [];
+  const next = initializeRun(rows, input.source !== "target-project" && state.truncated);
+  next.origin = input.source === "target-project" ? { lineage, loadTargetProject: true } : { lineage };
+  const { rowCount } = await client.query(
+    `WITH available AS (
+       SELECT id FROM research.dataset_workflows WHERE id=$1 AND workspace_id=$2 AND release_channel=$3 AND principal_id=$4
+         AND revision=$5 AND run_status NOT IN ('running','queued') AND NOT run_requested
+         AND (run_lease_until IS NULL OR run_lease_until<=now()) AND last_error IS DISTINCT FROM 'dataset_integration_delivery'
+         FOR UPDATE SKIP LOCKED
+     ) UPDATE research.dataset_workflows SET run_state=$6::jsonb,run_status='queued',run_requested=true,
+       run_progress=NULL,updated_at=now(),last_error=NULL,run_lease=NULL,run_lease_until=NULL
+       WHERE id IN (SELECT id FROM available)`,
+    [action.workflowId, key.workspaceId, key.channel, principal, action.revision, JSON.stringify(next)],
+  );
+  if (!rowCount) return { status: "waiting" as const };
+  return { status: "queued" as const, recordCount: input.source === "target-project" ? null : rows.length, workflowId: action.workflowId };
+}
+
+async function advanceDelivery(k: DatasetRunKey, c: Claim, definition: DatasetDefinition) {
   const { state } = c;
   const delivery = state.delivery!;
   const stage = definition.stages[state.stageIndex]!;
@@ -270,14 +334,15 @@ export async function advanceDatasetRuns(channel:SignalReleaseChannel){
     try{
       c=await claim(k);if(!c)continue;
       const definition = datasetDefinition.parse(c.definition);
-      delivering = Boolean(c.state.delivery);
+      delivering = Boolean(c.state.delivery) || Boolean(definition.then && c.state.stageIndex >= definition.stages.length);
       if(Date.now()-Date.parse(c.state.deadlineStartedAt ?? c.state.startedAt)>(definition.maxRunMinutes??1440)*60*1000) {
         if (c.state.delivery) {
           c.state.delivery.error = "dataset_run_deadline";
           await complete(k, c, c.state, "dataset_integration_delivery");
-          continue;
+        } else {
+          await complete(k, c, c.state, "dataset_run_deadline");
         }
-        throw new Error("dataset_run_deadline");
+        continue;
       }
       if (c.state.delivery) {
         const error = await advanceDelivery(k, c, definition);
